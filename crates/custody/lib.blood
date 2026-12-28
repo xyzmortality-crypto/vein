@@ -135,25 +135,25 @@ pub fn derive_mfa_fingerprint(device_secret: vein_types.Hash32, mfa_nonce: u64) 
     vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
 }
 
-/// Derive an opaque hardware-serial + enclave commitment (`H(0x71 || serial_hash || enclave_id || salt)`).
-/// Raw serial numbers never appear on-chain or in public endpoints.
-pub fn derive_device_id_hash(serial_hash: vein_types.Hash32, enclave_id: u64, salt: u64) -> vein_types.Hash32 {
-    let buf = std.bytes.Bytes.with_capacity(49)
+/// Derive an opaque hardware-serial + enclave commitment (`H(0x71 || serial_hash || enclave_id || salt_256)`).
+/// Uses a 256-bit off-chain salt so raw serials are brute-force resistant and GDPR-erasable.
+pub fn derive_device_id_hash(serial_hash: vein_types.Hash32, enclave_id: u64, salt: vein_types.Hash32) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(73)
     buf.push_byte(0x71u8)
     buf.push_bytes(serial_hash.bytes)
     buf.push_u64_le(enclave_id)
-    buf.push_u64_le(salt)
+    buf.push_bytes(salt.bytes)
     vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
 }
 
-/// Derive an opaque IP + geolocation commitment (`H(0x72 || ip_hash || geo_region || salt)`).
+/// Derive an opaque IP + geolocation commitment (`H(0x72 || ip_hash || geo_region || salt_256)`).
 /// Raw IP addresses and geolocation coordinates are never stored in plaintext or exposed publicly.
-pub fn derive_geo_ip_hash(ip_hash: vein_types.Hash32, geo_region_code: u64, salt: u64) -> vein_types.Hash32 {
-    let buf = std.bytes.Bytes.with_capacity(49)
+pub fn derive_geo_ip_hash(ip_hash: vein_types.Hash32, geo_region_code: u64, salt: vein_types.Hash32) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(73)
     buf.push_byte(0x72u8)
     buf.push_bytes(ip_hash.bytes)
     buf.push_u64_le(geo_region_code)
-    buf.push_u64_le(salt)
+    buf.push_bytes(salt.bytes)
     vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
 }
 
@@ -424,8 +424,9 @@ test "MFA vesting vault requires both factors and supports guardian recovery wit
     let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 1, 1)
     let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
     let f2_secret = vein_types.blake3_u64_pair(0x61u8, 99, 777)
-    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1001, 2002), 7, 42)
-    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 192, 168), 840, 42)
+    let salt_256 = vein_types.blake3_u64_pair(0x73u8, 42, 999)
+    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1001, 2002), 7, salt_256)
+    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 192, 168), 840, salt_256)
 
     let vault = MfaVestingVault.new(100_000, 10, f1_anchor, f2_secret, dev_id, geo_ip, [1, 2, 3], 2, 50)?
 
@@ -442,7 +443,7 @@ test "MFA vesting vault requires both factors and supports guardian recovery wit
 
     // Wrong hardware serial / device ID is rejected
     let good_f2 = derive_mfa_fingerprint(f2_secret, 0)
-    let wrong_dev = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 9999, 9999), 8, 42)
+    let wrong_dev = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 9999, 9999), 8, salt_256)
     let dev_rejected = try {
         let _ = vault.claim_unlock(f1_preimage, good_f2, wrong_dev, geo_ip, 1, 10)?
         false
@@ -463,7 +464,7 @@ test "MFA vesting vault requires both factors and supports guardian recovery wit
     assert clone_rejected
 
     // Foreign IP / geolocation triggers security hold
-    let foreign_geo = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 10, 20), 999, 42)
+    let foreign_geo = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 10, 20), 999, salt_256)
     let geo_held = try {
         let _ = vault.claim_unlock(f1_preimage, good_f2, dev_id, foreign_geo, 1, 10)?
         false
@@ -502,8 +503,9 @@ test "live primary key can veto hostile recovery during challenge window" {
     let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 5, 1)
     let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
     let f2_secret = vein_types.blake3_u64_pair(0x61u8, 55, 555)
-    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1, 2), 1, 1)
-    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 1, 2), 1, 1)
+    let s2 = vein_types.blake3_u64_pair(0x73u8, 1, 1)
+    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1, 2), 1, s2)
+    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 1, 2), 1, s2)
     let vault = MfaVestingVault.new(50_000, 10, f1_anchor, f2_secret, dev_id, geo_ip, [1, 2, 3], 2, 50)?
 
     let attacker_anchor = vein_types.blake3_u64_pair(0x30u8, 99, 1)

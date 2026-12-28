@@ -10,6 +10,7 @@ pub enum DagError {
     VertexLimitExceeded,
     SubnetCapExceeded,
     RateLimitExceeded,
+    InvalidBeaconReveal,
 }
 
 priv const MAX_TXS_PER_VERTEX: u64 = 10_000
@@ -275,6 +276,62 @@ test "security: PeerGuard blocks Eclipse subnet concentration and vertex flood" 
 
     // New round resets rate limit cleanly
     pg.allow_vertex_msg(7, 2)?
+}
+
+/// 2-phase Commit-Reveal RandomBeacon for unbiased gaming/casino/lottery randomness.
+/// Neither proposers nor players can bias entropy after committing.
+pub struct CommitRevealBeacon {
+    pub commitment: vein_types.Hash32,
+    pub entropy: vein_types.Hash32,
+    pub revealed: bool,
+}
+
+pub fn beacon_commit_hash(secret: vein_types.Hash32) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(33)
+    buf.push_byte(0x90u8)
+    buf.push_bytes(secret.bytes)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+pub fn CommitRevealBeacon.new(commitment: vein_types.Hash32) -> CommitRevealBeacon {
+    CommitRevealBeacon {
+        commitment,
+        entropy: vein_types.Hash32 { bytes: [0u8; 32] },
+        revealed: false,
+    }
+}
+
+pub fn CommitRevealBeacon.reveal(mut b: CommitRevealBeacon, secret: vein_types.Hash32) -> vein_types.Hash32 fails { DagError } {
+    if b.revealed || beacon_commit_hash(secret) != b.commitment {
+        fail DagError.InvalidBeaconReveal
+    }
+    let buf = std.bytes.Bytes.with_capacity(65)
+    buf.push_byte(0x91u8)
+    buf.push_bytes(b.commitment.bytes)
+    buf.push_bytes(secret.bytes)
+    b.entropy = vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+    b.revealed = true
+    b.entropy
+}
+
+test "security: CommitRevealBeacon rejects tampered secrets and mixes unbiased entropy" {
+    let secret = vein_types.blake3_u64_pair(0x99u8, 42, 777)
+    let commit = beacon_commit_hash(secret)
+    let beacon = CommitRevealBeacon.new(commit)
+
+    let wrong = vein_types.blake3_u64_pair(0x99u8, 0, 0)
+    let rejected = try {
+        let _ = beacon.reveal(wrong)?
+        false
+    } catch {
+        DagError.InvalidBeaconReveal => true
+        _ => false
+    }
+    assert rejected
+
+    let out = beacon.reveal(secret)?
+    assert beacon.revealed
+    assert out != secret
 }
 
 test "dag epoch pruning drops committed old rounds and preserves recent rounds" {
