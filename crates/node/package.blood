@@ -1,0 +1,12 @@
+Package {
+    name: "vein_node"
+    version: "0.1.0"
+    entry: "vein_node.main"
+    deps: [
+        Dep { name: "vein_types" },
+        Dep { name: "vein_dag" },
+        Dep { name: "vein_exec" },
+        Dep { name: "vein_exosome" },
+        Dep { name: "vein_evm" },
+    ]
+}

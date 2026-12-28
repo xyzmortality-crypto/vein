@@ -1,0 +1,5 @@
+Package {
+    name: "vein_dag"
+    version: "0.1.0"
+    deps: [Dep { name: "vein_types" }]
+}

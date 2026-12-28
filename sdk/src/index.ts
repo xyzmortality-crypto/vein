@@ -1,0 +1,64 @@
+export interface VeinNodeStatus {
+  chain_id: number;
+  validator_id: number;
+  genesis_hash: string;
+  state_root: string;
+  committed_round: number;
+  committed_txs: number;
+  lanes: number;
+  executed_txs: number;
+  hot_999: number;
+  evm_bridged_777: number;
+  exosomes: number;
+}
+
+export interface EvmBridgeDepositRequest {
+  sourceChainId: number;
+  evmSender: `0x${string}`;
+  recipientAccount: number;
+  amount: bigint;
+  bridgeNonce: bigint;
+}
+
+export interface ExosomeSpendDescriptor {
+  nullifierHex: string;
+  commitmentHex: string;
+  receptorTag: bigint;
+}
+
+export const DEVNET_CHAIN_ID = 77701;
+export const DEVNET_GENESIS_HASH =
+  "9adf4f9f84c644558e16e46f46710ca9aeb23aaef15c8a28ff9e36f98d6fb41a";
+
+export class VeinClient {
+  constructor(
+    private readonly rpcUrl: string,
+    private readonly expectedGenesisHash: string = DEVNET_GENESIS_HASH,
+  ) {}
+
+  /**
+   * Fetch node status and verify that the node's genesis hash matches
+   * the expected canonical chain provenance.
+   */
+  async getVerifiedStatus(): Promise<VeinNodeStatus> {
+    const res = await fetch(`${this.rpcUrl}/status`);
+    if (!res.ok) {
+      throw new Error(`vein-node RPC error: ${res.status} ${res.statusText}`);
+    }
+    const status = (await res.json()) as VeinNodeStatus;
+    if (status.genesis_hash !== this.expectedGenesisHash) {
+      throw new Error(
+        `Genesis provenance mismatch: expected ${this.expectedGenesisHash}, got ${status.genesis_hash}`,
+      );
+    }
+    return status;
+  }
+}
+
+export function normalizeEvmAddress(addr: string): `0x${string}` {
+  const clean = addr.toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(clean)) {
+    throw new Error(`Invalid 20-byte EVM address: ${addr}`);
+  }
+  return clean as `0x${string}`;
+}

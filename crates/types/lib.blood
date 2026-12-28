@@ -1,0 +1,188 @@
+namespace vein_types
+
+/// Linear digital asset: cannot be duplicated or silently dropped.
+/// Must be explicitly consumed via `merge_assets`, `split_asset`, `burn_asset`, or `into_parts`.
+pub linear struct Asset {
+    pub denom_id: u64,
+    pub amount: u64,
+}
+
+pub fn mint_asset(denom_id: u64, amount: u64) -> Asset {
+    Asset { denom_id, amount }
+}
+
+pub fn merge_assets(move a: Asset, move b: Asset) -> Asset {
+    let Asset { denom_id: d1, amount: a1 } = move a
+    let Asset { denom_id: _, amount: a2 } = move b
+    Asset { denom_id: d1, amount: a1 + a2 }
+}
+
+pub fn split_asset(move a: Asset, take_amount: u64) -> (Asset, Asset) {
+    let Asset { denom_id, amount } = move a
+    let take = if take_amount > amount { amount } else { take_amount }
+    let rem = amount - take
+    (Asset { denom_id, amount: take }, Asset { denom_id, amount: rem })
+}
+
+pub fn burn_asset(move a: Asset) -> u64 {
+    let Asset { denom_id: _, amount } = move a
+    amount
+}
+
+pub fn into_parts(move a: Asset) -> (u64, u64) {
+    let Asset { denom_id, amount } = move a
+    (denom_id, amount)
+}
+
+/// 32-byte BLAKE3 digest wrapper with Hash/Eq/Copy.
+@derive(Copy, Eq, Hash)
+pub struct Hash32 {
+    pub bytes: [u8; 32],
+}
+
+/// Static effect footprint for conflict-free parallel scheduling.
+/// `deltas` are commutative hot-state keys (e.g. AMM pools, fee accumulators)
+/// that do NOT conflict with each other across parallel lanes.
+pub struct EffectFootprint {
+    pub reads: Vec<u64>,
+    pub writes: Vec<u64>,
+    pub deltas: Vec<u64>,
+}
+
+pub fn EffectFootprint.empty() -> EffectFootprint {
+    EffectFootprint {
+        reads: [],
+        writes: [],
+        deltas: [],
+    }
+}
+
+/// Post-quantum crypto-agile transaction authentication proof.
+/// - `HashChainPQ`: 32-byte BLAKE3 preimage against an anchored session root (zero proving overhead).
+/// - `PqStarkBatch`: constant-size hash-based STARK batch proof reference (zero block-size bloat).
+/// - `SystemGenesis`: genesis / deterministic simulation marker.
+@derive(Copy, Eq)
+pub enum AuthProof {
+    HashChainPQ { key_id: u64, preimage: Hash32 },
+    PqStarkBatch { batch_id: u64 },
+    SystemGenesis,
+}
+
+/// 20-byte Ethereum/EVM address for MetaMask & cross-chain bridge compatibility.
+@derive(Copy, Eq, Hash)
+pub struct EvmAddr {
+    pub bytes: [u8; 20],
+}
+
+/// Deterministically map a 20-byte EVM address into Vein's 64-bit account space.
+pub fn EvmAddr.to_vein_id(addr: EvmAddr) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(21)
+    buf.push_byte(0x40u8)
+    buf.push_bytes(addr.bytes)
+    let digest = std.hash.blake3(buf.view_of())
+    let id: u64 = 0
+    for i in 0..8u64 {
+        id = id | (digest[i].to_u64() << (i * 8))
+    }
+    // Keep high bit set so EVM-mapped accounts never collide with low genesis IDs
+    id | 0x8000000000000000u64
+}
+
+/// Transaction payload variants.
+pub enum TxOp {
+    Transfer { from: u64, to: u64, amount: u64 },
+    HotDelta { key: u64, delta: i64 },
+    ExosomeSpend { nullifier: Hash32, new_commitment: Hash32, receptor_tag: u64 },
+    EvmTransfer { from: EvmAddr, to: EvmAddr, amount: u64 },
+    EvmBridgeDeposit { source_chain_id: u64, evm_sender: EvmAddr, recipient: u64, amount: u64, bridge_nonce: u64 },
+}
+
+/// Exosome: lipid-bilayer privacy vesicle carrying shielded cargo through the bloodstream.
+/// Only recipients with the matching receptor key recognize `receptor_tag`.
+@derive(Copy, Eq)
+pub struct Exosome {
+    pub commitment: Hash32,
+    pub nullifier: Hash32,
+    pub receptor_tag: u64,
+}
+
+pub struct Tx {
+    pub id: u64,
+    pub footprint: EffectFootprint,
+    pub op: TxOp,
+    pub auth: AuthProof,
+    pub is_exosome: bool,
+}
+
+/// Compute a deterministic BLAKE3 digest of two u64 values (domain-separated).
+pub fn blake3_u64_pair(domain: u8, a: u64, b: u64) -> Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(17)
+    buf.push_byte(domain)
+    buf.push_u64_le(a)
+    buf.push_u64_le(b)
+    Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// Compute H(0x20 || preimage) for 32-byte post-quantum hash-chain verification.
+pub fn blake3_hash_chain_step(preimage: Hash32) -> Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(33)
+    buf.push_byte(0x20u8)
+    buf.push_bytes(preimage.bytes)
+    Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// Canonical genesis configuration whose BLAKE3 digest anchors chain provenance.
+@derive(Copy, Eq)
+pub struct GenesisConfig {
+    pub chain_id: u64,
+    pub validator_count: u64,
+    pub initial_supply_per_acct: u64,
+}
+
+pub fn GenesisConfig.devnet() -> GenesisConfig {
+    GenesisConfig {
+        chain_id: 77701,
+        validator_count: 4,
+        initial_supply_per_acct: 10_000,
+    }
+}
+
+pub fn GenesisConfig.genesis_hash(cfg: GenesisConfig) -> Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(25)
+    buf.push_byte(0x01u8)
+    buf.push_u64_le(cfg.chain_id)
+    buf.push_u64_le(cfg.validator_count)
+    buf.push_u64_le(cfg.initial_supply_per_acct)
+    Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    let zero: u8 = '0'
+    let a: u8 = 'a'
+    if n < 10u8 { zero + n } else { a + (n - 10u8) }
+}
+
+pub fn Hash32.to_hex(h: Hash32) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let b = h.bytes[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    out.to_str() ?? ""
+}
+
+test "linear asset mint, split, merge, and burn" {
+    let a = mint_asset(1, 500)
+    let (left, right) = split_asset(move a, 200)
+    let merged = merge_assets(move left, move right)
+    assert burn_asset(move merged) == 500
+}
+
+test "blake3 domain-separated digest is deterministic" {
+    let h1 = blake3_u64_pair(1u8, 42, 99)
+    let h2 = blake3_u64_pair(1u8, 42, 99)
+    let h3 = blake3_u64_pair(2u8, 42, 99)
+    assert h1 == h2
+    assert h1 != h3
+}

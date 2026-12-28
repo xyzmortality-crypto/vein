@@ -1,0 +1,270 @@
+namespace vein_dag
+
+@derive(Copy, Eq)
+pub enum DagError {
+    InvalidAuthor,
+    InsufficientParents,
+    Equivocation,
+}
+
+@derive(Copy, Eq, Hash)
+pub struct VertexRef {
+    pub round: u64,
+    pub author: u64,
+    pub digest: vein_types.Hash32,
+}
+
+/// A vertex in the multi-proposer uncertified DAG.
+pub struct DagVertex {
+    pub round: u64,
+    pub author: u64,
+    pub parents: Vec<VertexRef>,
+    pub txs: Vec<vein_types.Tx>,
+    pub digest: vein_types.Hash32,
+}
+
+pub fn compute_vertex_digest(round: u64, author: u64, tx_count: u64, parent_count: u64) -> vein_types.Hash32 {
+    let h = std.hash.Blake3.new()
+    let buf = std.bytes.Bytes.with_capacity(32)
+    buf.push_u64_le(round)
+    buf.push_u64_le(author)
+    buf.push_u64_le(tx_count)
+    buf.push_u64_le(parent_count)
+    h.update(buf.view_of())
+    vein_types.Hash32 { bytes: h.finish() }
+}
+
+pub fn make_vertex(round: u64, author: u64, parents: Vec<VertexRef>, txs: Vec<vein_types.Tx>) -> DagVertex {
+    let digest = compute_vertex_digest(round, author, txs.len(), parents.len())
+    DagVertex { round, author, parents: parents.clone(), txs: txs.clone(), digest }
+}
+
+pub struct DagState {
+    pub validator_count: u64,
+    pub quorum: u64,
+    pub current_round: u64,
+    pub committed_round: u64,
+    pub vertices: Vec<DagVertex>,
+    pub committed_digests: Set<vein_types.Hash32>,
+}
+
+pub fn DagState.new(validator_count: u64) -> DagState {
+    let f = (validator_count - 1) / 3
+    let quorum = (2 * f) + 1
+    DagState {
+        validator_count,
+        quorum,
+        current_round: 0,
+        committed_round: 0,
+        vertices: [],
+        committed_digests: Set.new(),
+    }
+}
+
+priv fn has_vertex(dag: DagState, round: u64, author: u64) -> Option<vein_types.Hash32> {
+    for v in dag.vertices {
+        if v.round == round && v.author == author {
+            return .Some(v.digest)
+        }
+    }
+    .None
+}
+
+/// Insert a vertex into the uncertified DAG after checking author bounds,
+/// equivocation, and 2f+1 parent quorum for round > 0.
+pub fn DagState.insert_vertex(mut dag: DagState, move v: DagVertex) fails { DagError } {
+    if v.author >= dag.validator_count {
+        fail DagError.InvalidAuthor
+    }
+    if has_vertex(dag, v.round, v.author) is .Some(existing) {
+        if existing == v.digest {
+            return ()
+        }
+        fail DagError.Equivocation
+    }
+    if v.round > 0 {
+        let distinct_authors = Set.new<u64>()
+        for p in v.parents {
+            if p.round == v.round - 1 && p.author < dag.validator_count {
+                let _ = distinct_authors.insert(p.author)
+            }
+        }
+        if distinct_authors.len() < dag.quorum {
+            fail DagError.InsufficientParents
+        }
+    }
+    if v.round > dag.current_round {
+        dag.current_round = v.round
+    }
+    dag.vertices.push(move v)
+}
+
+/// Check if a vertex in `round + 1` directly references `(round, author)`.
+priv fn references_target(v: DagVertex, target_round: u64, target_author: u64) -> bool {
+    for p in v.parents {
+        if p.round == target_round && p.author == target_author {
+            return true
+        }
+    }
+    false
+}
+
+/// 2-round Mysticeti-style anchor commit:
+/// For candidate anchor `(r, leader = r % N)`, if round `r + 2` has >= quorum
+/// vertices whose parents in `r + 1` reference `(r, leader)`, commit `r` and
+/// return all newly committed transactions in deterministic `(round, author)` order.
+pub fn DagState.try_commit(mut dag: DagState) -> Vec<vein_types.Tx> {
+    let newly_committed: Vec<vein_types.Tx> = []
+    if dag.current_round < 2 {
+        return move newly_committed
+    }
+    let max_candidate = dag.current_round - 2
+    for r in (dag.committed_round)..=max_candidate {
+        let leader = r % dag.validator_count
+        if has_vertex(dag, r, leader).is_none() {
+            continue
+        }
+        // Count round r+1 supporters of (r, leader)
+        let r1_supporters = Set.new<u64>()
+        for v1 in dag.vertices {
+            if v1.round == r + 1 && references_target(v1, r, leader) {
+                let _ = r1_supporters.insert(v1.author)
+            }
+        }
+        // Count round r+2 certificates referencing r+1 supporters
+        let r2_votes: u64 = 0
+        for v2 in dag.vertices {
+            if v2.round == r + 2 {
+                let links_supporter = false
+                for p in v2.parents {
+                    if p.round == r + 1 && r1_supporters.contains(p.author) {
+                        links_supporter = true
+                        break
+                    }
+                }
+                if links_supporter {
+                    r2_votes += 1
+                }
+            }
+        }
+        if r2_votes >= dag.quorum {
+            dag.committed_round = r + 1
+            // Deterministically linearize all uncommitted vertices up to round r
+            for cr in 0..=r {
+                for ca in 0..dag.validator_count {
+                    for idx in 0..dag.vertices.len() {
+                        if dag.vertices[idx].round == cr && dag.vertices[idx].author == ca {
+                            if dag.committed_digests.insert(dag.vertices[idx].digest) {
+                                for tx in dag.vertices[idx].txs {
+                                    newly_committed.push(tx.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    move newly_committed
+}
+
+priv fn round_refs(dag: DagState, r: u64) -> Vec<VertexRef> {
+    let refs: Vec<VertexRef> = []
+    for v in dag.vertices {
+        if v.round == r {
+            refs.push(VertexRef { round: v.round, author: v.author, digest: v.digest })
+        }
+    }
+    move refs
+}
+
+test "2-round multi-proposer DAG commits deterministically and rejects equivocation" {
+    let dag = DagState.new(4)
+    assert dag.quorum == 3
+
+    // Round 0: 4 proposers
+    for a in 0..4u64 {
+        let tx = vein_types.Tx {
+            id: a + 1,
+            footprint: vein_types.EffectFootprint { reads: [a + 1], writes: [a + 10], deltas: [] },
+            op: .Transfer { from: a + 1, to: a + 10, amount: 10 },
+            auth: .SystemGenesis,
+            is_exosome: false,
+        }
+        dag.insert_vertex(make_vertex(0, a, [], [move tx]))?
+    }
+
+    // Equivocation test: same (0, 0) with different tx count -> rejected
+    let equivocated = try {
+        dag.insert_vertex(make_vertex(0, 0, [], []))?
+        false
+    } catch {
+        DagError.Equivocation => true
+        _ => false
+    }
+    assert equivocated
+
+    // Round 1 & Round 2: 3 of 4 validators advance (simulating 1 offline validator)
+    let r0 = round_refs(dag, 0)
+    for a in 0..3u64 {
+        dag.insert_vertex(make_vertex(1, a, r0.clone(), []))?
+    }
+    let committed1 = dag.try_commit()
+    assert committed1.is_empty()
+
+    let r1 = round_refs(dag, 1)
+    for a in 0..3u64 {
+        dag.insert_vertex(make_vertex(2, a, r1.clone(), []))?
+    }
+    let committed2 = dag.try_commit()
+    assert committed2.len() == 4
+    assert dag.committed_round == 1
+}
+
+test "property: two honest nodes commit identical tx order regardless of arrival permutation" (seed: u64, mut random: std.Tape) {
+    let dag_a = DagState.new(4)
+    let dag_b = DagState.new(4)
+
+    // Build 3 rounds of vertices
+    let all_r0: Vec<DagVertex> = []
+    for a in 0..4u64 {
+        let tx = vein_types.Tx {
+            id: a + 100,
+            footprint: vein_types.EffectFootprint.empty(),
+            op: .HotDelta { key: 999, delta: 5i64 },
+            auth: .SystemGenesis,
+            is_exosome: false,
+        }
+        all_r0.push(make_vertex(0, a, [], [move tx]))
+    }
+
+    // Insert into dag_a forward, dag_b in permuted order
+    for i in 0..4u64 {
+        dag_a.insert_vertex(all_r0[i].clone())?
+    }
+    let flip = random.pick(4)
+    for i in 0..4u64 {
+        let idx = (i + flip) % 4
+        dag_b.insert_vertex(all_r0[idx].clone())?
+    }
+
+    let r0_refs = round_refs(dag_a, 0)
+    for a in 0..3u64 {
+        let v1 = make_vertex(1, a, r0_refs.clone(), [])
+        dag_a.insert_vertex(v1.clone())?
+        dag_b.insert_vertex(move v1)?
+    }
+    let r1_refs = round_refs(dag_a, 1)
+    for a in 0..3u64 {
+        let v2 = make_vertex(2, a, r1_refs.clone(), [])
+        dag_a.insert_vertex(v2.clone())?
+        dag_b.insert_vertex(move v2)?
+    }
+
+    let out_a = dag_a.try_commit()
+    let out_b = dag_b.try_commit()
+    assert out_a.len() == out_b.len()
+    for i in 0..out_a.len() {
+        assert out_a[i].id == out_b[i].id
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "vein_exec"
+    version: "0.1.0"
+    deps: [Dep { name: "vein_types" }, Dep { name: "vein_dag" }]
+}

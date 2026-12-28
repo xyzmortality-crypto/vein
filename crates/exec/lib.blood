@@ -1,0 +1,341 @@
+namespace vein_exec
+
+@derive(Copy, Eq)
+pub enum ExecError {
+    InsufficientBalance,
+    DuplicateNullifier,
+    NegativeHotBalance,
+    InvalidAuthProof,
+    DuplicateBridgeNonce,
+}
+
+/// Swappable storage-read effect:
+/// - Validator nodes back this with local NVMe KV / in-memory state.
+/// - Stateless / light clients back this with KZG/Merkle witness proofs.
+/// - Tests back this with pure in-memory layers.
+pub service StateView {
+    fn get_balance(acct: u64) -> u64
+    fn has_nullifier(nf: vein_types.Hash32) -> bool
+}
+
+/// Crypto-agile PQC authentication effect:
+/// Swappable across epochs (e.g. HashChainPQ, PqStarkBatch, MlDsa44) without changing execution or DAG logic.
+pub service SigVerifier {
+    fn verify_auth(tx_id: u64, auth: vein_types.AuthProof) -> bool
+}
+
+/// A conflict-free execution lane of transactions.
+pub struct Lane {
+    pub lane_id: u64,
+    pub txs: Vec<vein_types.Tx>,
+}
+
+/// Pure output of executing one lane against `StateView` and `SigVerifier`.
+pub struct StateDeltaBatch {
+    pub writes: Map<u64, u64>,
+    pub deltas: Map<u64, i64>,
+    pub new_nullifiers: Vec<vein_types.Hash32>,
+    pub new_commitments: Vec<vein_types.Hash32>,
+    pub executed_count: u64,
+}
+
+pub fn StateDeltaBatch.new() -> StateDeltaBatch {
+    StateDeltaBatch {
+        writes: Map.new(),
+        deltas: Map.new(),
+        new_nullifiers: [],
+        new_commitments: [],
+        executed_count: 0,
+    }
+}
+
+priv fn has_write_conflict(a: vein_types.Tx, b: vein_types.Tx) -> bool {
+    for w in a.footprint.writes {
+        if b.footprint.writes.contains(w) || b.footprint.reads.contains(w) {
+            return true
+        }
+    }
+    for r in a.footprint.reads {
+        if b.footprint.writes.contains(r) {
+            return true
+        }
+    }
+    false
+}
+
+/// Partition transactions into conflict-free parallel lanes.
+/// - Public txs with disjoint `reads`/`writes` share a lane.
+/// - Commutative `deltas` (hot accounts) never conflict and pack into the same lane.
+/// - `is_exosome` txs are routed to a dedicated Exosome batch-proof lane.
+pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
+    let lanes: Vec<Lane> = []
+    let exosomes: Vec<vein_types.Tx> = []
+
+    for tx in txs {
+        if tx.is_exosome {
+            exosomes.push(tx.clone())
+            continue
+        }
+        let placed = false
+        for i in 0..lanes.len() {
+            let conflict = false
+            for j in 0..lanes[i].txs.len() {
+                if has_write_conflict(lanes[i].txs[j], tx) {
+                    conflict = true
+                    break
+                }
+            }
+            if !conflict {
+                lanes[i].txs.push(tx.clone())
+                placed = true
+                break
+            }
+        }
+        if !placed {
+            let id = lanes.len()
+            lanes.push(Lane { lane_id: id, txs: [tx.clone()] })
+        }
+    }
+
+    if !exosomes.is_empty() {
+        let id = lanes.len()
+        lanes.push(Lane { lane_id: id, txs: move exosomes })
+    }
+    move lanes
+}
+
+/// Execute a single conflict-free lane using `StateView` and `SigVerifier` effects.
+pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifier } fails { ExecError } {
+    let batch = StateDeltaBatch.new()
+    for tx in lane.txs {
+        if !SigVerifier.verify_auth(tx.id, tx.auth) {
+            fail ExecError.InvalidAuthProof
+        }
+        match tx.op {
+            .Transfer { from, to, amount } => {
+                let from_bal = batch.writes.lookup(from) ?? StateView.get_balance(from)
+                if from_bal < amount {
+                    fail ExecError.InsufficientBalance
+                }
+                let to_bal = batch.writes.lookup(to) ?? StateView.get_balance(to)
+                batch.writes.insert(from, from_bal - amount)
+                batch.writes.insert(to, to_bal + amount)
+            }
+            .HotDelta { key, delta } => {
+                let prev = batch.deltas.lookup(key) ?? 0i64
+                batch.deltas.insert(key, prev + delta)
+            }
+            .ExosomeSpend { nullifier, new_commitment, receptor_tag: _ } => {
+                if StateView.has_nullifier(nullifier) {
+                    fail ExecError.DuplicateNullifier
+                }
+                for seen in batch.new_nullifiers {
+                    if seen == nullifier {
+                        fail ExecError.DuplicateNullifier
+                    }
+                }
+                batch.new_nullifiers.push(nullifier)
+                batch.new_commitments.push(new_commitment)
+            }
+            .EvmTransfer { from, to, amount } => {
+                let from_id = from.to_vein_id()
+                let to_id = to.to_vein_id()
+                let from_bal = batch.writes.lookup(from_id) ?? StateView.get_balance(from_id)
+                if from_bal < amount {
+                    fail ExecError.InsufficientBalance
+                }
+                let to_bal = batch.writes.lookup(to_id) ?? StateView.get_balance(to_id)
+                batch.writes.insert(from_id, from_bal - amount)
+                batch.writes.insert(to_id, to_bal + amount)
+            }
+            .EvmBridgeDeposit { source_chain_id, evm_sender: _, recipient, amount, bridge_nonce } => {
+                let replay_key = vein_types.blake3_u64_pair(0x41u8, source_chain_id, bridge_nonce)
+                if StateView.has_nullifier(replay_key) {
+                    fail ExecError.DuplicateBridgeNonce
+                }
+                for seen in batch.new_nullifiers {
+                    if seen == replay_key {
+                        fail ExecError.DuplicateBridgeNonce
+                    }
+                }
+                batch.new_nullifiers.push(replay_key)
+                let prev = batch.writes.lookup(recipient) ?? StateView.get_balance(recipient)
+                batch.writes.insert(recipient, prev + amount)
+            }
+        }
+        batch.executed_count += 1
+    }
+    move batch
+}
+
+/// Aggregate and commit multiple parallel `StateDeltaBatch` results into canonical state.
+pub fn apply_batches(
+    batches: Vec<StateDeltaBatch>,
+    mut balances: Map<u64, u64>,
+    mut nullifiers: Set<vein_types.Hash32>,
+    mut commitments: Vec<vein_types.Hash32>,
+) -> u64 fails { ExecError } {
+    let total_exec: u64 = 0
+    for batch in batches {
+        total_exec += batch.executed_count
+        batch.writes.for_each { acct, val =>
+            balances.insert(acct, val)
+        }
+        batch.deltas.for_each { key, delta =>
+            let cur = (balances.lookup(key) ?? 0).to_i64()
+            let next = cur + delta
+            if next < 0i64 {
+                fail ExecError.NegativeHotBalance
+            }
+            balances.insert(key, next.to_u64())
+        }
+        for nf in batch.new_nullifiers {
+            if !nullifiers.insert(nf) {
+                fail ExecError.DuplicateNullifier
+            }
+        }
+        for cm in batch.new_commitments {
+            commitments.push(cm)
+        }
+    }
+    total_exec
+}
+
+/// Compute a deterministic BLAKE3 state root over sorted balances and Exosome state.
+pub fn compute_state_root(
+    committed_round: u64,
+    balances: Map<u64, u64>,
+    nullifier_count: u64,
+    commitments: Vec<vein_types.Hash32>,
+) -> vein_types.Hash32 {
+    let keys: Vec<u64> = []
+    balances.for_each { k, _v =>
+        keys.push(k)
+    }
+    keys.sort()
+
+    let h = std.hash.Blake3.new()
+    let hdr = std.bytes.Bytes.with_capacity(24)
+    hdr.push_u64_le(committed_round)
+    hdr.push_u64_le(keys.len())
+    hdr.push_u64_le(nullifier_count)
+    h.update(hdr.view_of())
+
+    for k in keys {
+        let entry = std.bytes.Bytes.with_capacity(16)
+        entry.push_u64_le(k)
+        entry.push_u64_le(balances.lookup(k) ?? 0)
+        h.update(entry.view_of())
+    }
+    for cm in commitments {
+        h.update(cm.bytes)
+    }
+    vein_types.Hash32 { bytes: h.finish() }
+}
+
+priv layer MockStateView: StateView {
+    fn get_balance(acct: u64) -> u64 {
+        if acct == 1 { 1000 } else if acct == 3 { 500 } else { 0 }
+    }
+    fn has_nullifier(_nf: vein_types.Hash32) -> bool { false }
+}
+
+priv layer MockSigVerifier: SigVerifier {
+    fn verify_auth(_tx_id: u64, auth: vein_types.AuthProof) -> bool {
+        match auth {
+            .HashChainPQ { key_id, preimage } => {
+                // Anchor = blake3_hash_chain_step(blake3_u64_pair(0x30, key_id, 1))
+                let secret_k1 = vein_types.blake3_u64_pair(0x30u8, key_id, 1)
+                let expected_anchor = vein_types.blake3_hash_chain_step(secret_k1)
+                vein_types.blake3_hash_chain_step(preimage) == expected_anchor
+            }
+            .PqStarkBatch { batch_id: _ } => true
+            .SystemGenesis => true
+        }
+    }
+}
+
+test "hot deltas pack into one lane and aggregate commutatively with PQ hash-chain auth" {
+    let txs: Vec<vein_types.Tx> = []
+    for i in 0..10u64 {
+        let k1 = vein_types.blake3_u64_pair(0x30u8, i, 1)
+        txs.push(vein_types.Tx {
+            id: i,
+            footprint: vein_types.EffectFootprint { reads: [], writes: [], deltas: [999] },
+            op: .HotDelta { key: 999, delta: 25i64 },
+            auth: .HashChainPQ { key_id: i, preimage: k1 },
+            is_exosome: false,
+        })
+    }
+    let lanes = partition_lanes(txs)
+    assert lanes.len() == 1
+
+    provide { MockStateView, MockSigVerifier } {
+        let batches: Vec<StateDeltaBatch> = []
+        for lane in lanes {
+            batches.push(execute_lane(lane)?)
+        }
+        let balances = Map.new<u64, u64>()
+        let nullifiers = Set.new<vein_types.Hash32>()
+        let commitments: Vec<vein_types.Hash32> = []
+        let count = apply_batches(batches, mut balances, mut nullifiers, mut commitments)?
+        assert count == 10
+        assert (balances.lookup(999) ?? 0) == 250
+    }
+}
+
+test "invalid PQ hash-chain preimage is rejected" {
+    let bad_preimage = vein_types.blake3_u64_pair(0x30u8, 99, 999)
+    let tx = vein_types.Tx {
+        id: 1,
+        footprint: vein_types.EffectFootprint { reads: [], writes: [], deltas: [999] },
+        op: .HotDelta { key: 999, delta: 10i64 },
+        auth: .HashChainPQ { key_id: 1, preimage: bad_preimage },
+        is_exosome: false,
+    }
+    let lanes = partition_lanes([move tx])
+    provide { MockStateView, MockSigVerifier } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.InvalidAuthProof => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "duplicate exosome nullifier is rejected" {
+    let nf = vein_types.blake3_u64_pair(1u8, 7, 77)
+    let cm1 = vein_types.blake3_u64_pair(2u8, 8, 88)
+    let cm2 = vein_types.blake3_u64_pair(2u8, 9, 99)
+    let txs: Vec<vein_types.Tx> = [
+        vein_types.Tx {
+            id: 1,
+            footprint: vein_types.EffectFootprint.empty(),
+            op: .ExosomeSpend { nullifier: nf, new_commitment: cm1, receptor_tag: 1 },
+            auth: .PqStarkBatch { batch_id: 1 },
+            is_exosome: true,
+        },
+        vein_types.Tx {
+            id: 2,
+            footprint: vein_types.EffectFootprint.empty(),
+            op: .ExosomeSpend { nullifier: nf, new_commitment: cm2, receptor_tag: 2 },
+            auth: .PqStarkBatch { batch_id: 1 },
+            is_exosome: true,
+        },
+    ]
+    let lanes = partition_lanes(txs)
+    assert lanes.len() == 1
+    provide { MockStateView, MockSigVerifier } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.DuplicateNullifier => true
+            _ => false
+        }
+        assert rejected
+    }
+}

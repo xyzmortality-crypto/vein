@@ -1,0 +1,33 @@
+services:
+  validator-0:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vein-node:devnet
+    command: ["--serve", "0", "8080"]
+    ports:
+      - "8080:8080"
+
+  validator-1:
+    image: vein-node:devnet
+    depends_on:
+      - validator-0
+    command: ["--serve", "1", "8080"]
+    ports:
+      - "8081:8080"
+
+  validator-2:
+    image: vein-node:devnet
+    depends_on:
+      - validator-0
+    command: ["--serve", "2", "8080"]
+    ports:
+      - "8082:8080"
+
+  validator-3:
+    image: vein-node:devnet
+    depends_on:
+      - validator-0
+    command: ["--serve", "3", "8080"]
+    ports:
+      - "8083:8080"

@@ -1,0 +1,3 @@
+Workspace {
+    members: ["crates/types", "crates/dag", "crates/exec", "crates/exosome", "crates/evm", "crates/node"]
+}

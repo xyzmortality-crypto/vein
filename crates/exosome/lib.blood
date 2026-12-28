@@ -1,0 +1,83 @@
+namespace vein_exosome
+
+/// Client-side secret material for Exosome privacy vesicles.
+/// Designed to compile to freestanding `wasm32-unknown-unknown` so wallets
+/// encapsulate assets client-side before entering the bloodstream.
+@derive(Copy, Eq)
+pub struct ExosomeSecret {
+    pub sk: u64,
+    pub blinding: u64,
+}
+
+/// Derive a post-quantum hiding commitment H(0x10 || denom_id || amount || blinding).
+pub fn derive_commitment(denom_id: u64, amount: u64, blinding: u64) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(25)
+    buf.push_byte(0x10u8)
+    buf.push_u64_le(denom_id)
+    buf.push_u64_le(amount)
+    buf.push_u64_le(blinding)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// Derive a unique nullifier H(0x11 || sk || commitment) to prevent double-spends.
+pub fn derive_nullifier(sk: u64, commitment: vein_types.Hash32) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(41)
+    buf.push_byte(0x11u8)
+    buf.push_u64_le(sk)
+    buf.push_bytes(commitment.bytes)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// Derive a 64-bit receptor tag so only target recipients recognize their Exosome.
+pub fn derive_receptor_tag(receptor_key: u64, commitment: vein_types.Hash32) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(41)
+    buf.push_byte(0x12u8)
+    buf.push_u64_le(receptor_key)
+    buf.push_bytes(commitment.bytes)
+    let digest = std.hash.blake3(buf.view_of())
+    let tag: u64 = 0
+    for i in 0..8u64 {
+        tag = tag | (digest[i].to_u64() << (i * 8))
+    }
+    tag
+}
+
+/// Encapsulate a linear `Asset` into an Exosome transaction client-side.
+pub fn encapsulate_asset(
+    tx_id: u64,
+    move asset: vein_types.Asset,
+    secret: ExosomeSecret,
+    receptor_key: u64,
+    auth: vein_types.AuthProof,
+) -> vein_types.Tx {
+    let (denom_id, amount) = vein_types.into_parts(move asset)
+    let cm = derive_commitment(denom_id, amount, secret.blinding)
+    let nf = derive_nullifier(secret.sk, cm)
+    let receptor_tag = derive_receptor_tag(receptor_key, cm)
+    vein_types.Tx {
+        id: tx_id,
+        footprint: vein_types.EffectFootprint.empty(),
+        op: .ExosomeSpend {
+            nullifier: nf,
+            new_commitment: cm,
+            receptor_tag,
+        },
+        auth,
+        is_exosome: true,
+    }
+}
+
+test "exosome commitment, nullifier, and receptor tag are deterministic and domain-separated" {
+    let asset = vein_types.mint_asset(0, 250)
+    let sec = ExosomeSecret { sk: 42, blinding: 9001 }
+    let tx = encapsulate_asset(1, move asset, sec, 777, .SystemGenesis)
+    assert tx.is_exosome
+    match tx.op {
+        .ExosomeSpend { nullifier, new_commitment, receptor_tag } => {
+            assert nullifier != new_commitment
+            assert receptor_tag == derive_receptor_tag(777, new_commitment)
+            assert receptor_tag != derive_receptor_tag(778, new_commitment)
+        }
+        _ => assert false
+    }
+}

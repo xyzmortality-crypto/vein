@@ -1,0 +1,87 @@
+namespace vein_evm
+
+/// Build a 20-byte EVM address deterministically from a 64-bit seed (for tests/relayers).
+pub fn evm_addr_from_u64(seed: u64) -> vein_types.EvmAddr {
+    let digest = vein_types.blake3_u64_pair(0x42u8, seed, 0)
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0..20u64 {
+        out[i] = digest.bytes[i]
+    }
+    vein_types.EvmAddr { bytes: out }
+}
+
+/// Compute the canonical replay-protection key for a cross-chain bridge deposit.
+pub fn bridge_replay_key(source_chain_id: u64, bridge_nonce: u64) -> vein_types.Hash32 {
+    vein_types.blake3_u64_pair(0x41u8, source_chain_id, bridge_nonce)
+}
+
+/// Translate an EVM-addressed transfer into a Vein parallel-lane `Tx`
+/// with a static `EffectFootprint` derived from both 20-byte addresses.
+pub fn translate_evm_transfer(
+    tx_id: u64,
+    from: vein_types.EvmAddr,
+    to: vein_types.EvmAddr,
+    amount: u64,
+    auth: vein_types.AuthProof,
+) -> vein_types.Tx {
+    let from_id = from.to_vein_id()
+    let to_id = to.to_vein_id()
+    vein_types.Tx {
+        id: tx_id,
+        footprint: vein_types.EffectFootprint {
+            reads: [from_id],
+            writes: [from_id, to_id],
+            deltas: [],
+        },
+        op: .EvmTransfer { from, to, amount },
+        auth,
+        is_exosome: false,
+    }
+}
+
+/// Construct a cross-chain bridge deposit transaction (e.g., from Ethereum/Arbitrum/Avalanche C-Chain).
+pub fn build_bridge_deposit(
+    tx_id: u64,
+    source_chain_id: u64,
+    evm_sender: vein_types.EvmAddr,
+    recipient: u64,
+    amount: u64,
+    bridge_nonce: u64,
+    auth: vein_types.AuthProof,
+) -> vein_types.Tx {
+    vein_types.Tx {
+        id: tx_id,
+        footprint: vein_types.EffectFootprint {
+            reads: [],
+            writes: [recipient],
+            deltas: [],
+        },
+        op: .EvmBridgeDeposit {
+            source_chain_id,
+            evm_sender,
+            recipient,
+            amount,
+            bridge_nonce,
+        },
+        auth,
+        is_exosome: false,
+    }
+}
+
+test "evm address maps deterministically into high Vein account space" {
+    let a1 = evm_addr_from_u64(1)
+    let a2 = evm_addr_from_u64(2)
+    let id1 = a1.to_vein_id()
+    let id2 = a2.to_vein_id()
+    assert id1 == a1.to_vein_id()
+    assert id1 != id2
+    assert (id1 & 0x8000000000000000u64) != 0
+}
+
+test "bridge replay keys are distinct across chains and nonces" {
+    let eth_1 = bridge_replay_key(1, 0)
+    let avax_1 = bridge_replay_key(43114, 0)
+    let eth_2 = bridge_replay_key(1, 1)
+    assert eth_1 != avax_1
+    assert eth_1 != eth_2
+}

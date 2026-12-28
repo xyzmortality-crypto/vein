@@ -1,0 +1,14 @@
+{
+  "name": "@vein-chain/sdk",
+  "version": "0.1.0",
+  "description": "TypeScript SDK for Vein — high-throughput Blood-native L1 with PQC auth, Exosome privacy, and EVM bridge support",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

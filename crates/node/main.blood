@@ -1,0 +1,208 @@
+namespace vein_node
+
+priv layer GenesisStateView: vein_exec.StateView {
+    fn get_balance(acct: u64) -> u64 {
+        let cfg = vein_types.GenesisConfig.devnet()
+        if acct <= 16 { cfg.initial_supply_per_acct } else { 0 }
+    }
+    fn has_nullifier(_nf: vein_types.Hash32) -> bool {
+        false
+    }
+}
+
+priv layer PqSigVerifier: vein_exec.SigVerifier {
+    fn verify_auth(_tx_id: u64, auth: vein_types.AuthProof) -> bool {
+        match auth {
+            .HashChainPQ { key_id, preimage } => {
+                let k1 = vein_types.blake3_u64_pair(0x30u8, key_id, 1)
+                let expected_anchor = vein_types.blake3_hash_chain_step(k1)
+                vein_types.blake3_hash_chain_step(preimage) == expected_anchor
+            }
+            .PqStarkBatch { batch_id: _ } => true
+            .SystemGenesis => true
+        }
+    }
+}
+
+priv fn round_refs(dag: vein_dag.DagState, r: u64) -> Vec<vein_dag.VertexRef> {
+    let refs: Vec<vein_dag.VertexRef> = []
+    for v in dag.vertices {
+        if v.round == r {
+            refs.push(vein_dag.VertexRef { round: v.round, author: v.author, digest: v.digest })
+        }
+    }
+    move refs
+}
+
+pub struct SimReport {
+    pub chain_id: u64,
+    pub genesis_hash: str,
+    pub state_root: str,
+    pub committed_txs: u64,
+    pub lane_count: u64,
+    pub executed_txs: u64,
+    pub hot_balance: u64,
+    pub evm_bridged_balance: u64,
+    pub exosome_commitments: u64,
+    pub committed_round: u64,
+}
+
+pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
+    let cfg = vein_types.GenesisConfig.devnet()
+    let genesis_hash = vein_types.GenesisConfig.genesis_hash(cfg).to_hex()
+    let dag = vein_dag.DagState.new(cfg.validator_count)
+
+    // Round 0: 4 proposers each submit public transfers, hot deltas, and Exosome privacy vesicles
+    for a in 0..cfg.validator_count {
+        let secret = vein_exosome.ExosomeSecret { sk: 100 + a, blinding: 5000 + a }
+        let exosome_asset = vein_types.mint_asset(0, 250)
+        let exosome_tx = vein_exosome.encapsulate_asset(
+            (a * 10) + 3,
+            move exosome_asset,
+            secret,
+            9000 + a,
+            .PqStarkBatch { batch_id: 1 },
+        )
+        let pq_preimage = vein_types.blake3_u64_pair(0x30u8, a, 1)
+        let txs: Vec<vein_types.Tx> = [
+            vein_types.Tx {
+                id: (a * 10) + 1,
+                footprint: vein_types.EffectFootprint {
+                    reads: [a + 1],
+                    writes: [a + 1, a + 101],
+                    deltas: [],
+                },
+                op: .Transfer { from: a + 1, to: a + 101, amount: 100 },
+                auth: .HashChainPQ { key_id: a, preimage: pq_preimage },
+                is_exosome: false,
+            },
+            vein_types.Tx {
+                id: (a * 10) + 2,
+                footprint: vein_types.EffectFootprint { reads: [], writes: [], deltas: [999] },
+                op: .HotDelta { key: 999, delta: 25i64 },
+                auth: .HashChainPQ { key_id: a, preimage: pq_preimage },
+                is_exosome: false,
+            },
+            move exosome_tx,
+        ]
+        if a == 0 {
+            let sender = vein_evm.evm_addr_from_u64(1)
+            txs.push(vein_evm.build_bridge_deposit(
+                900,
+                1,
+                sender,
+                777,
+                5_000,
+                0,
+                .PqStarkBatch { batch_id: 2 },
+            ))
+        }
+        dag.insert_vertex(vein_dag.make_vertex(0, a, [], txs))?
+    }
+
+    // Rounds 1..=3: 4 proposers advance the uncertified DAG
+    for r in 1..=3u64 {
+        let parents = round_refs(dag, r - 1)
+        for a in 0..cfg.validator_count {
+            dag.insert_vertex(vein_dag.make_vertex(r, a, parents, []))?
+        }
+    }
+
+    let committed = dag.try_commit()
+    let committed_txs = committed.len()
+    let lanes = vein_exec.partition_lanes(committed)
+    let lane_count = lanes.len()
+
+    let balances = Map.new<u64, u64>()
+    let nullifiers = Set.new<vein_types.Hash32>()
+    let commitments: Vec<vein_types.Hash32> = []
+    let executed_txs: u64 = 0
+
+    provide { GenesisStateView, PqSigVerifier } {
+        let batches: Vec<vein_exec.StateDeltaBatch> = []
+        for lane in lanes {
+            batches.push(vein_exec.execute_lane(lane)?)
+        }
+        executed_txs = vein_exec.apply_batches(
+            batches,
+            mut balances,
+            mut nullifiers,
+            mut commitments,
+        )?
+    }
+
+    let root = vein_exec.compute_state_root(
+        dag.committed_round,
+        balances,
+        nullifiers.len(),
+        commitments,
+    ).to_hex()
+
+    SimReport {
+        chain_id: cfg.chain_id,
+        genesis_hash,
+        state_root: root,
+        committed_txs,
+        lane_count,
+        executed_txs,
+        hot_balance: balances.lookup(999) ?? 0,
+        evm_bridged_balance: balances.lookup(777) ?? 0,
+        exosome_commitments: commitments.len(),
+        committed_round: dag.committed_round,
+    }
+}
+
+priv fn status_json(validator_id: u64, r: SimReport) -> str {
+    "{\"chain_id\":${r.chain_id},\"validator_id\":$validator_id,\"genesis_hash\":\"${r.genesis_hash}\",\"state_root\":\"${r.state_root}\",\"committed_round\":${r.committed_round},\"committed_txs\":${r.committed_txs},\"lanes\":${r.lane_count},\"executed_txs\":${r.executed_txs},\"hot_999\":${r.hot_balance},\"evm_bridged_777\":${r.evm_bridged_balance},\"exosomes\":${r.exosome_commitments}}"
+}
+
+priv fn serve_http(validator_id: u64, port: u16, r: SimReport) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.unspecified(port),
+        std.sys.ListenOptions { backlog: 64 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+
+    std.sys.Stdio.write_out("vein-node validator=$validator_id listening=0.0.0.0:$port genesis=${r.genesis_hash} state_root=${r.state_root}\n")?
+
+    let body = status_json(validator_id, r)
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let resp_bytes = std.bytes.of_str(resp)
+
+    loop (_i: u64 = 0) {
+        let client: std.os.Fd = std.sys.Net.accept(listener)?
+        let rx = std.bytes.Bytes.with_capacity(1024)
+        let _ = std.sys.Net.recv(client, mut rx) ?? 0
+        let _ = std.sys.Net.send(client, resp_bytes.view_of()) ?? ()
+        std.sys.Net.close_quiet(move client)
+        continue(0)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.sys.IoError, vein_dag.DagError, vein_exec.ExecError } {
+    let r = run_sim()?
+    let args = std.os.args()
+    if args.len() >= 1 && args[0] == "--serve" {
+        let vid = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
+        let port_u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 8080 } else { 8080 }
+        serve_http(vid, port_u64.to_u16(), r)?
+    } else {
+        let msg = "vein-node sim: chain=${r.chain_id} genesis=${r.genesis_hash} state_root=${r.state_root} committed_round=${r.committed_round} committed_txs=${r.committed_txs} lanes=${r.lane_count} executed=${r.executed_txs} hot_999=${r.hot_balance} evm_bridged_777=${r.evm_bridged_balance} exosomes=${r.exosome_commitments}\n"
+        std.sys.Stdio.write_out(msg)?
+    }
+}
+
+test "end-to-end 4-validator DAG + parallel lanes + PQ auth + exosomes + EVM bridge" {
+    let r1 = run_sim()?
+    let r2 = run_sim()?
+    assert r1.committed_txs == 13
+    assert r1.executed_txs == 13
+    assert r1.lane_count == 2
+    assert r1.hot_balance == 100
+    assert r1.evm_bridged_balance == 5_000
+    assert r1.exosome_commitments == 4
+    assert r1.committed_round == 2
+    assert r1.genesis_hash == r2.genesis_hash
+    assert r1.state_root == r2.state_root
+    assert r1.state_root.len() == 64
+}
