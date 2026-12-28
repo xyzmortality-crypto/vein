@@ -297,32 +297,52 @@ pub fn apply_batches(
     total_exec
 }
 
-/// Compute a deterministic BLAKE3 state root over sorted balances and Exosome state.
+/// Compute a deterministic, order-independent BLAKE3 state root in O(N) without sorting keys.
+/// Each `(acct, bal)` entry is hashed into a 32-byte leaf digest and combined via commutative XOR,
+/// then mixed with `committed_round`, `nullifier_count`, and `commitments`.
 pub fn compute_state_root(
     committed_round: u64,
     balances: Map<u64, u64>,
     nullifier_count: u64,
     commitments: Vec<vein_types.Hash32>,
 ) -> vein_types.Hash32 {
-    let keys: Vec<u64> = []
-    balances.for_each { k, _v =>
-        keys.push(k)
+    let acc0: u64 = 0
+    let acc1: u64 = 0
+    let acc2: u64 = 0
+    let acc3: u64 = 0
+    let entry_count: u64 = 0
+
+    balances.for_each { k, v =>
+        let leaf = vein_types.blake3_u64_pair(0x50u8, k, v)
+        let w0: u64 = 0
+        let w1: u64 = 0
+        let w2: u64 = 0
+        let w3: u64 = 0
+        for i in 0..8u64 {
+            let shift = i * 8
+            w0 = w0 | (leaf.bytes[i].to_u64() << shift)
+            w1 = w1 | (leaf.bytes[i + 8].to_u64() << shift)
+            w2 = w2 | (leaf.bytes[i + 16].to_u64() << shift)
+            w3 = w3 | (leaf.bytes[i + 24].to_u64() << shift)
+        }
+        acc0 = acc0 ^ w0
+        acc1 = acc1 ^ w1
+        acc2 = acc2 ^ w2
+        acc3 = acc3 ^ w3
+        entry_count += 1
     }
-    keys.sort()
 
     let h = std.hash.Blake3.new()
-    let hdr = std.bytes.Bytes.with_capacity(24)
+    let hdr = std.bytes.Bytes.with_capacity(56)
     hdr.push_u64_le(committed_round)
-    hdr.push_u64_le(keys.len())
+    hdr.push_u64_le(entry_count)
     hdr.push_u64_le(nullifier_count)
+    hdr.push_u64_le(acc0)
+    hdr.push_u64_le(acc1)
+    hdr.push_u64_le(acc2)
+    hdr.push_u64_le(acc3)
     h.update(hdr.view_of())
 
-    for k in keys {
-        let entry = std.bytes.Bytes.with_capacity(16)
-        entry.push_u64_le(k)
-        entry.push_u64_le(balances.lookup(k) ?? 0)
-        h.update(entry.view_of())
-    }
     for cm in commitments {
         h.update(cm.bytes)
     }
