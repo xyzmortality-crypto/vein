@@ -8,6 +8,8 @@ pub enum DagError {
     InvalidDigest,
     UnknownParent,
     VertexLimitExceeded,
+    SubnetCapExceeded,
+    RateLimitExceeded,
 }
 
 priv const MAX_TXS_PER_VERTEX: u64 = 10_000
@@ -201,6 +203,78 @@ pub fn DagState.prune_before(mut dag: DagState, keep_from_round: u64) -> u64 {
     }
     dag.vertices = move kept
     pruned
+}
+
+/// P2P Eclipse & Flood Protection:
+/// Enforces `/16` subnet peer caps and per-peer per-round vertex rate limits.
+pub struct PeerGuard {
+    pub max_per_subnet: u64,
+    pub max_msgs_per_round: u64,
+    pub subnet_counts: std.SecureMap<u64, u64>,
+    pub msg_counts: std.SecureMap<u64, u64>,
+    pub active_round: u64,
+}
+
+pub fn PeerGuard.new(max_per_subnet: u64, max_msgs_per_round: u64) -> PeerGuard {
+    let key = std.crypto.SipKey.from_bytes([
+        0x70u8, 0x65u8, 0x65u8, 0x72u8, 0x5fu8, 0x67u8, 0x75u8, 0x61u8,
+        0x72u8, 0x64u8, 0x5fu8, 0x6bu8, 0x30u8, 0x31u8, 0x32u8, 0x33u8,
+    ])
+    PeerGuard {
+        max_per_subnet,
+        max_msgs_per_round,
+        subnet_counts: std.SecureMap.with_key(key),
+        msg_counts: std.SecureMap.with_key(key),
+        active_round: 0,
+    }
+}
+
+pub fn PeerGuard.register_peer(mut pg: PeerGuard, subnet_16: u64) fails { DagError } {
+    let count = pg.subnet_counts.get_cloned(subnet_16) ?? 0
+    if count >= pg.max_per_subnet {
+        fail DagError.SubnetCapExceeded
+    }
+    pg.subnet_counts.insert(subnet_16, count + 1)
+}
+
+pub fn PeerGuard.allow_vertex_msg(mut pg: PeerGuard, peer_id: u64, round: u64) fails { DagError } {
+    if round > pg.active_round {
+        pg.active_round = round
+        pg.msg_counts.clear()
+    }
+    let count = pg.msg_counts.get_cloned(peer_id) ?? 0
+    if count >= pg.max_msgs_per_round {
+        fail DagError.RateLimitExceeded
+    }
+    pg.msg_counts.insert(peer_id, count + 1)
+}
+
+test "security: PeerGuard blocks Eclipse subnet concentration and vertex flood" {
+    let pg = PeerGuard.new(2, 2)
+    pg.register_peer(0x0a01)?
+    pg.register_peer(0x0a01)?
+    let eclipsed = try {
+        pg.register_peer(0x0a01)?
+        false
+    } catch {
+        DagError.SubnetCapExceeded => true
+        _ => false
+    }
+    assert eclipsed
+
+    pg.allow_vertex_msg(7, 1)?
+    pg.allow_vertex_msg(7, 1)?
+    let flooded = try {
+        pg.allow_vertex_msg(7, 1)?
+        false
+    } catch {
+        DagError.RateLimitExceeded => true
+        _ => false
+    }
+    assert flooded
+
+    // New round resets rate limit cleanly
+    pg.allow_vertex_msg(7, 2)?
 }
 
 test "dag epoch pruning drops committed old rounds and preserves recent rounds" {

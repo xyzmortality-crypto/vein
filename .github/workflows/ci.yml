@@ -30,11 +30,12 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           echo "BLOOD_CC=clang" >> "$GITHUB_ENV"
 
-      - name: Check & Test
+      - name: Check, Test & Fuzz
         run: |
           blood --version
           blood check
           blood test
+          blood test --fuzz 3s
 
       - name: Build vein-node & Checksums
         run: |

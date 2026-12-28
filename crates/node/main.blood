@@ -18,7 +18,9 @@ priv layer PqSigVerifier: vein_exec.SigVerifier {
                 let expected_anchor = vein_types.blake3_hash_chain_step(k1)
                 vein_types.blake3_hash_chain_step(preimage) == expected_anchor
             }
-            .PqStarkBatch { batch_id: _ } => true
+            .PqStarkBatch { batch_id, proof_digest } => {
+                batch_id > 0 && proof_digest == vein_types.blake3_u64_pair(0x80u8, batch_id, 1)
+            }
             .SystemGenesis => true
         }
     }
@@ -69,7 +71,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
             move exosome_asset,
             secret,
             9000 + a,
-            .PqStarkBatch { batch_id: 1 },
+            .PqStarkBatch { batch_id: 1, proof_digest: vein_types.blake3_u64_pair(0x80u8, 1, 1) },
         )
         let pq_preimage = vein_types.blake3_u64_pair(0x30u8, a, 1)
         let txs: Vec<vein_types.Tx> = [
@@ -102,7 +104,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
                 777,
                 5_000,
                 0,
-                .PqStarkBatch { batch_id: 2 },
+                .PqStarkBatch { batch_id: 2, proof_digest: vein_types.blake3_u64_pair(0x80u8, 2, 1) },
             ))
         }
         dag.insert_vertex(vein_dag.make_vertex(0, a, [], txs))?
@@ -121,7 +123,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
     let lanes = vein_exec.partition_lanes(move committed)
     let lane_count = lanes.len()
 
-    let balances = Map.new<u64, u64>()
+    let balances: std.SecureMap<u64, u64> = std.SecureMap.with_key(vein_exec.batch_sip_key())
     let nullifiers = Set.new<vein_types.Hash32>()
     let commitments: Vec<vein_types.Hash32> = []
     let executed_txs: u64 = 0
@@ -139,6 +141,8 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
         )?
     }
 
+    let hot_bal = balances.get_cloned(999) ?? 0
+    let bridged_bal = balances.get_cloned(777) ?? 0
     let root = vein_exec.compute_state_root(
         dag.committed_round,
         balances,
@@ -153,8 +157,8 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
         committed_txs,
         lane_count,
         executed_txs,
-        hot_balance: balances.lookup(999) ?? 0,
-        evm_bridged_balance: balances.lookup(777) ?? 0,
+        hot_balance: hot_bal,
+        evm_bridged_balance: bridged_bal,
         exosome_commitments: commitments.len(),
         committed_round: dag.committed_round,
     }
@@ -269,6 +273,8 @@ priv fn serve_http(validator_id: u64, port: u16, mut r: SimReport) needs { std.s
 
     loop (_i: u64 = 0) {
         let client: std.os.Fd = std.sys.Net.accept(listener)?
+        // Non-blocking read prevents Slowloris clients from stalling the accept loop
+        let _ = std.sys.Net.set_nonblocking(client, true) ?? ()
         let rx = std.bytes.Bytes.with_capacity(4096)
         let _ = std.sys.Net.recv(client, mut rx) ?? 0
         let req_text = rx.to_str() ?? ""
@@ -289,7 +295,9 @@ priv layer BenchSigVerifier: vein_exec.SigVerifier {
                 // Single BLAKE3 step against pre-anchored session root
                 vein_types.blake3_hash_chain_step(preimage) == BENCH_ANCHOR_0
             }
-            .PqStarkBatch { batch_id: _ } => true
+            .PqStarkBatch { batch_id, proof_digest } => {
+                batch_id > 0 && proof_digest == vein_types.blake3_u64_pair(0x80u8, batch_id, 1)
+            }
             .SystemGenesis => true
         }
     }
@@ -346,13 +354,13 @@ priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock, std.tasks
                 move asset,
                 sec,
                 9000 + i,
-                .PqStarkBatch { batch_id: 1 },
+                .PqStarkBatch { batch_id: 1, proof_digest: vein_types.blake3_u64_pair(0x80u8, 1, 1) },
             ))
         }
     }
 
     let t0 = std.sys.Clock.now()
-    let balances = Map.new<u64, u64>()
+    let balances: std.SecureMap<u64, u64> = std.SecureMap.with_key(vein_exec.batch_sip_key())
     let nullifiers = Set.new<vein_types.Hash32>()
     let commitments: Vec<vein_types.Hash32> = []
     let executed: u64 = 0

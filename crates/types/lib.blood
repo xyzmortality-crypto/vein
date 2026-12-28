@@ -76,7 +76,7 @@ pub fn EffectFootprint.empty() -> EffectFootprint {
 @derive(Copy, Eq)
 pub enum AuthProof {
     HashChainPQ { key_id: u64, preimage: Hash32 },
-    PqStarkBatch { batch_id: u64 },
+    PqStarkBatch { batch_id: u64, proof_digest: Hash32 },
     SystemGenesis,
 }
 
