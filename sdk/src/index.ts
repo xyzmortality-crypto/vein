@@ -78,6 +78,18 @@ export class VeinClient {
     return this.rpcCall<string>("eth_blockNumber");
   }
 
+  async ethGetBalance(address: `0x${string}`): Promise<string> {
+    return this.rpcCall<string>("eth_getBalance", [address, "latest"]);
+  }
+
+  async getEvents(): Promise<{ chain_id: number; committed_round: number; executed_txs: number; exosomes: number }> {
+    const res = await fetch(`${this.rpcUrl}/events`);
+    if (!res.ok) {
+      throw new Error(`vein-node /events error: ${res.status} ${res.statusText}`);
+    }
+    return (await res.json()) as { chain_id: number; committed_round: number; executed_txs: number; exosomes: number };
+  }
+
   async submitTransfer(): Promise<{ accepted: boolean; committed_round: number; executed_txs: number }> {
     return this.rpcCall("vein_submitTransfer");
   }

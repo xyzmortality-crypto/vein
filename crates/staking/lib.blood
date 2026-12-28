@@ -1,0 +1,96 @@
+namespace vein_staking
+
+@derive(Copy, Eq)
+pub enum StakingError {
+    UnknownValidator,
+    InsufficientStake,
+    ValidatorJailed,
+    ZeroStake,
+}
+
+@derive(Copy, Eq)
+pub struct ValidatorInfo {
+    pub id: u64,
+    pub stake: u64,
+    pub rewards: u64,
+    pub jailed: bool,
+    pub slashed_count: u64,
+}
+
+pub struct StakingPool {
+    pub validators: Vec<ValidatorInfo>,
+    pub total_stake: u64,
+}
+
+pub fn StakingPool.new() -> StakingPool {
+    StakingPool {
+        validators: [],
+        total_stake: 0,
+    }
+}
+
+pub fn StakingPool.register_or_stake(mut pool: StakingPool, id: u64, amount: u64) fails { StakingError } {
+    if amount == 0 {
+        fail StakingError.ZeroStake
+    }
+    for i in 0..pool.validators.len() {
+        if pool.validators[i].id == id {
+            if pool.validators[i].jailed {
+                fail StakingError.ValidatorJailed
+            }
+            pool.validators[i].stake += amount
+            pool.total_stake += amount
+            return ()
+        }
+    }
+    pool.validators.push(ValidatorInfo {
+        id,
+        stake: amount,
+        rewards: 0,
+        jailed: false,
+        slashed_count: 0,
+    })
+    pool.total_stake += amount
+}
+
+/// Distribute epoch fee/block rewards proportionally to active (non-jailed) validators.
+pub fn StakingPool.distribute_rewards(mut pool: StakingPool, reward_pool: u64) {
+    if pool.total_stake == 0 || reward_pool == 0 {
+        return ()
+    }
+    for i in 0..pool.validators.len() {
+        if !pool.validators[i].jailed {
+            let share = (reward_pool * pool.validators[i].stake) / pool.total_stake
+            pool.validators[i].rewards += share
+        }
+    }
+}
+
+/// Slash 50% of a Byzantine validator's stake and jail them upon `DagError.Equivocation`.
+pub fn StakingPool.slash_equivocation(mut pool: StakingPool, id: u64) -> u64 fails { StakingError } {
+    for i in 0..pool.validators.len() {
+        if pool.validators[i].id == id {
+            let penalty = pool.validators[i].stake / 2
+            pool.validators[i].stake -= penalty
+            pool.total_stake -= penalty
+            pool.validators[i].jailed = true
+            pool.validators[i].slashed_count += 1
+            return penalty
+        }
+    }
+    fail StakingError.UnknownValidator
+}
+
+test "staking distributes proportional rewards and slashes equivocators" {
+    let pool = StakingPool.new()
+    pool.register_or_stake(0, 1_000)?
+    pool.register_or_stake(1, 3_000)?
+    pool.distribute_rewards(400)
+    assert pool.validators[0].rewards == 100
+    assert pool.validators[1].rewards == 300
+
+    let slashed = pool.slash_equivocation(1)?
+    assert slashed == 1_500
+    assert pool.validators[1].jailed
+    assert pool.total_stake == 2_500
+}

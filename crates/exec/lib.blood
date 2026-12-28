@@ -49,6 +49,13 @@ pub struct Lane {
     pub txs: Vec<vein_types.Tx>,
 }
 
+/// Deterministic structured event emitted by transaction execution for indexers/explorers.
+pub struct ChainEvent {
+    pub kind: str,
+    pub tx_id: u64,
+    pub amount: u64,
+}
+
 /// Pure output of executing one lane against `StateView`, `SigVerifier`, and `GasMeter`.
 /// Uses `std.SecureMap` (SipHash-keyed) to defend against HashDoS on untrusted account keys.
 pub struct StateDeltaBatch {
@@ -56,6 +63,7 @@ pub struct StateDeltaBatch {
     pub deltas: std.SecureMap<u64, i64>,
     pub new_nullifiers: Vec<vein_types.Hash32>,
     pub new_commitments: Vec<vein_types.Hash32>,
+    pub events: Vec<ChainEvent>,
     pub executed_count: u64,
 }
 
@@ -73,6 +81,7 @@ pub fn StateDeltaBatch.new() -> StateDeltaBatch {
         deltas: std.SecureMap.with_key(key),
         new_nullifiers: [],
         new_commitments: [],
+        events: [],
         executed_count: 0,
     }
 }
@@ -158,10 +167,12 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 }
                 batch.writes.insert(from, from_bal - amount)
                 batch.writes.insert(to, to_bal + amount)
+                batch.events.push(ChainEvent { kind: "Transfer", tx_id: tx.id, amount })
             }
             .HotDelta { key, delta } => {
                 let prev = batch.deltas.get_cloned(key) ?? 0i64
                 batch.deltas.insert(key, prev + delta)
+                batch.events.push(ChainEvent { kind: "HotDelta", tx_id: tx.id, amount: 0 })
             }
             .ExosomeSpend { nullifier, new_commitment, receptor_tag: _ } => {
                 if StateView.has_nullifier(nullifier) {
@@ -174,6 +185,7 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 }
                 batch.new_nullifiers.push(nullifier)
                 batch.new_commitments.push(new_commitment)
+                batch.events.push(ChainEvent { kind: "ExosomeSpend", tx_id: tx.id, amount: 0 })
             }
             .EvmTransfer { from, to, amount } => {
                 if amount == 0 {
@@ -194,6 +206,7 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 }
                 batch.writes.insert(from_id, from_bal - amount)
                 batch.writes.insert(to_id, to_bal + amount)
+                batch.events.push(ChainEvent { kind: "EvmTransfer", tx_id: tx.id, amount })
             }
             .EvmBridgeDeposit { source_chain_id, evm_sender: _, recipient, amount, bridge_nonce } => {
                 if amount == 0 {
@@ -214,6 +227,7 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                     fail ExecError.BalanceOverflow
                 }
                 batch.writes.insert(recipient, prev + amount)
+                batch.events.push(ChainEvent { kind: "EvmBridgeDeposit", tx_id: tx.id, amount })
             }
         }
         batch.executed_count += 1

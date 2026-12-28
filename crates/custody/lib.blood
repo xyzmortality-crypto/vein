@@ -1,0 +1,133 @@
+namespace vein_custody
+
+@derive(Copy, Eq)
+pub enum CustodyError {
+    InvalidThreshold,
+    DuplicateSigner,
+    UnauthorizedSigner,
+    TimelockActive,
+    InsufficientApprovals,
+    SessionExpired,
+    SpendCapExceeded,
+}
+
+/// Institutional M-of-N threshold custody vault with timelock enforcement.
+pub struct ThresholdVault {
+    pub threshold: u64,
+    pub signers: Vec<u64>,
+    pub approvals: Set<u64>,
+    pub unlock_round: u64,
+    pub executed: bool,
+}
+
+pub fn ThresholdVault.new(threshold: u64, signers: Vec<u64>, unlock_round: u64) -> ThresholdVault fails { CustodyError } {
+    if threshold == 0 || threshold > signers.len() {
+        fail CustodyError.InvalidThreshold
+    }
+    ThresholdVault {
+        threshold,
+        signers: signers.clone(),
+        approvals: Set.new(),
+        unlock_round,
+        executed: false,
+    }
+}
+
+pub fn ThresholdVault.approve(mut vault: ThresholdVault, signer_id: u64) fails { CustodyError } {
+    if !vault.signers.contains(signer_id) {
+        fail CustodyError.UnauthorizedSigner
+    }
+    if !vault.approvals.insert(signer_id) {
+        fail CustodyError.DuplicateSigner
+    }
+}
+
+pub fn ThresholdVault.execute_release(mut vault: ThresholdVault, current_round: u64) fails { CustodyError } {
+    if current_round < vault.unlock_round {
+        fail CustodyError.TimelockActive
+    }
+    if vault.approvals.len() < vault.threshold {
+        fail CustodyError.InsufficientApprovals
+    }
+    vault.executed = true
+}
+
+/// Bounded post-quantum `HashChainPQ` session capability for AI agents and HFT desks.
+pub struct SessionCap {
+    pub key_id: u64,
+    pub max_spend: u64,
+    pub spent: u64,
+    pub expires_round: u64,
+}
+
+pub fn SessionCap.authorize_spend(mut cap: SessionCap, amount: u64, current_round: u64) fails { CustodyError } {
+    if current_round > cap.expires_round {
+        fail CustodyError.SessionExpired
+    }
+    if amount > cap.max_spend || cap.spent > cap.max_spend - amount {
+        fail CustodyError.SpendCapExceeded
+    }
+    cap.spent += amount
+}
+
+test "institutional 2-of-3 vault enforces unique signers, threshold, and timelock" {
+    let vault = ThresholdVault.new(2, [10, 20, 30], 5)?
+    vault.approve(10)?
+
+    // Duplicate signer rejected
+    let dup = try {
+        vault.approve(10)?
+        false
+    } catch {
+        CustodyError.DuplicateSigner => true
+        _ => false
+    }
+    assert dup
+
+    // Below threshold rejected even after unlock_round
+    let low = try {
+        vault.execute_release(6)?
+        false
+    } catch {
+        CustodyError.InsufficientApprovals => true
+        _ => false
+    }
+    assert low
+
+    vault.approve(20)?
+
+    // Timelock active at round 4
+    let locked = try {
+        vault.execute_release(4)?
+        false
+    } catch {
+        CustodyError.TimelockActive => true
+        _ => false
+    }
+    assert locked
+
+    vault.execute_release(5)?
+    assert vault.executed
+}
+
+test "session cap enforces spend limit and expiry round" {
+    let cap = SessionCap { key_id: 1, max_spend: 500, spent: 0, expires_round: 10 }
+    cap.authorize_spend(300, 5)?
+    let over = try {
+        cap.authorize_spend(250, 5)?
+        false
+    } catch {
+        CustodyError.SpendCapExceeded => true
+        _ => false
+    }
+    assert over
+
+    let expired = try {
+        cap.authorize_spend(50, 11)?
+        false
+    } catch {
+        CustodyError.SessionExpired => true
+        _ => false
+    }
+    assert expired
+}

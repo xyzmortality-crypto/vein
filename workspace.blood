@@ -1,3 +1,12 @@
 Workspace {
-    members: ["crates/types", "crates/dag", "crates/exec", "crates/exosome", "crates/evm", "crates/node"]
+    members: [
+        "crates/types",
+        "crates/dag",
+        "crates/exec",
+        "crates/exosome",
+        "crates/evm",
+        "crates/staking",
+        "crates/custody",
+        "crates/node",
+    ]
 }
