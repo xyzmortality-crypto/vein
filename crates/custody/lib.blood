@@ -9,6 +9,10 @@ pub enum CustodyError {
     InsufficientApprovals,
     SessionExpired,
     SpendCapExceeded,
+    MfaVerificationFailed,
+    RecoveryNotPending,
+    RecoveryChallengeActive,
+    NothingToClaim,
 }
 
 /// Institutional M-of-N threshold custody vault with timelock enforcement.
@@ -68,6 +72,147 @@ pub fn SessionCap.authorize_spend(mut cap: SessionCap, amount: u64, current_roun
         fail CustodyError.SpendCapExceeded
     }
     cap.spent += amount
+}
+
+/// Derive a privacy-preserving on-chain MFA device/biometric fingerprint:
+/// `H(0x60 || device_secret || mfa_nonce)`. The raw biometric/Passkey never leaves the device.
+pub fn derive_mfa_fingerprint(device_secret: vein_types.Hash32, mfa_nonce: u64) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(41)
+    buf.push_byte(0x60u8)
+    buf.push_bytes(device_secret.bytes)
+    buf.push_u64_le(mfa_nonce)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// On-chain MFA-protected vesting vault with time-delayed guardian recovery
+/// so early investors/users prove 2-factor identity on unlock and never get locked out.
+pub struct MfaVestingVault {
+    pub total_allocation: u64,
+    pub claimed: u64,
+    pub unlock_round: u64,
+    pub factor1_anchor: vein_types.Hash32,
+    pub factor2_device_secret: vein_types.Hash32,
+    pub mfa_nonce: u64,
+    pub guardians: Vec<u64>,
+    pub recovery_threshold: u64,
+    pub recovery_delay_rounds: u64,
+    pub pending_recovery: bool,
+    pub recovery_unlock_round: u64,
+    pub pending_factor1_anchor: vein_types.Hash32,
+    pub pending_factor2_secret: vein_types.Hash32,
+    pub recovery_approvals: Set<u64>,
+}
+
+pub fn MfaVestingVault.new(
+    total_allocation: u64,
+    unlock_round: u64,
+    factor1_anchor: vein_types.Hash32,
+    factor2_device_secret: vein_types.Hash32,
+    guardians: Vec<u64>,
+    recovery_threshold: u64,
+    recovery_delay_rounds: u64,
+) -> MfaVestingVault fails { CustodyError } {
+    if recovery_threshold == 0 || recovery_threshold > guardians.len() {
+        fail CustodyError.InvalidThreshold
+    }
+    MfaVestingVault {
+        total_allocation,
+        claimed: 0,
+        unlock_round,
+        factor1_anchor,
+        factor2_device_secret,
+        mfa_nonce: 0,
+        guardians: guardians.clone(),
+        recovery_threshold,
+        recovery_delay_rounds,
+        pending_recovery: false,
+        recovery_unlock_round: 0,
+        pending_factor1_anchor: factor1_anchor,
+        pending_factor2_secret: factor2_device_secret,
+        recovery_approvals: Set.new(),
+    }
+}
+
+/// Claim vested allocation by proving BOTH:
+/// - Factor 1: valid `HashChainPQ` preimage matching `factor1_anchor`
+/// - Factor 2: valid salted device/WebAuthn fingerprint matching `derive_mfa_fingerprint(device_secret, mfa_nonce)`
+pub fn MfaVestingVault.claim_unlock(
+    mut v: MfaVestingVault,
+    factor1_preimage: vein_types.Hash32,
+    factor2_fingerprint: vein_types.Hash32,
+    current_round: u64,
+) -> u64 fails { CustodyError } {
+    if current_round < v.unlock_round {
+        fail CustodyError.TimelockActive
+    }
+    if v.claimed >= v.total_allocation {
+        fail CustodyError.NothingToClaim
+    }
+    if vein_types.blake3_hash_chain_step(factor1_preimage) != v.factor1_anchor {
+        fail CustodyError.MfaVerificationFailed
+    }
+    let expected_f2 = derive_mfa_fingerprint(v.factor2_device_secret, v.mfa_nonce)
+    if factor2_fingerprint != expected_f2 {
+        fail CustodyError.MfaVerificationFailed
+    }
+    let amount = v.total_allocation - v.claimed
+    v.claimed = v.total_allocation
+    v.mfa_nonce += 1
+    amount
+}
+
+/// Guardian-initiated recovery when an investor loses their primary key/device.
+/// Enters a `recovery_delay_rounds` challenge window where the live primary key can veto.
+pub fn MfaVestingVault.approve_recovery(
+    mut v: MfaVestingVault,
+    guardian_id: u64,
+    new_factor1_anchor: vein_types.Hash32,
+    new_factor2_secret: vein_types.Hash32,
+    current_round: u64,
+) fails { CustodyError } {
+    if !v.guardians.contains(guardian_id) {
+        fail CustodyError.UnauthorizedSigner
+    }
+    if !v.pending_recovery {
+        v.pending_recovery = true
+        v.pending_factor1_anchor = new_factor1_anchor
+        v.pending_factor2_secret = new_factor2_secret
+        v.recovery_unlock_round = current_round + v.recovery_delay_rounds
+        v.recovery_approvals = Set.new()
+    }
+    if !v.recovery_approvals.insert(guardian_id) {
+        fail CustodyError.DuplicateSigner
+    }
+}
+
+/// Live primary key can cancel any unauthorized recovery attempt during the challenge window.
+pub fn MfaVestingVault.cancel_recovery(mut v: MfaVestingVault, factor1_preimage: vein_types.Hash32) fails { CustodyError } {
+    if !v.pending_recovery {
+        fail CustodyError.RecoveryNotPending
+    }
+    if vein_types.blake3_hash_chain_step(factor1_preimage) != v.factor1_anchor {
+        fail CustodyError.MfaVerificationFailed
+    }
+    v.pending_recovery = false
+    v.recovery_approvals = Set.new()
+}
+
+/// Finalize key rotation after quorum of guardians approved and the challenge window elapsed.
+pub fn MfaVestingVault.finalize_recovery(mut v: MfaVestingVault, current_round: u64) fails { CustodyError } {
+    if !v.pending_recovery {
+        fail CustodyError.RecoveryNotPending
+    }
+    if v.recovery_approvals.len() < v.recovery_threshold {
+        fail CustodyError.InsufficientApprovals
+    }
+    if current_round < v.recovery_unlock_round {
+        fail CustodyError.RecoveryChallengeActive
+    }
+    v.factor1_anchor = v.pending_factor1_anchor
+    v.factor2_device_secret = v.pending_factor2_secret
+    v.mfa_nonce += 1
+    v.pending_recovery = false
+    v.recovery_approvals = Set.new()
 }
 
 test "institutional 2-of-3 vault enforces unique signers, threshold, and timelock" {
@@ -130,4 +275,59 @@ test "session cap enforces spend limit and expiry round" {
         _ => false
     }
     assert expired
+}
+
+test "MFA vesting vault requires both factors and supports guardian recovery without lockout" {
+    let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 1, 1)
+    let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
+    let f2_secret = vein_types.blake3_u64_pair(0x61u8, 99, 777)
+
+    let vault = MfaVestingVault.new(100_000, 10, f1_anchor, f2_secret, [1, 2, 3], 2, 50)?
+
+    // Single-factor attempt (wrong Factor 2 fingerprint) is rejected
+    let bad_f2 = derive_mfa_fingerprint(vein_types.blake3_u64_pair(0x61u8, 0, 0), 0)
+    let rejected = try {
+        let _ = vault.claim_unlock(f1_preimage, bad_f2, 10)?
+        false
+    } catch {
+        CustodyError.MfaVerificationFailed => true
+        _ => false
+    }
+    assert rejected
+
+    // Simulate lost primary key -> 2-of-3 guardians initiate recovery at round 10 (delay 50 -> round 60)
+    let new_f1_preimage = vein_types.blake3_u64_pair(0x30u8, 2, 1)
+    let new_f1_anchor = vein_types.blake3_hash_chain_step(new_f1_preimage)
+    let new_f2_secret = vein_types.blake3_u64_pair(0x61u8, 88, 888)
+
+    vault.approve_recovery(1, new_f1_anchor, new_f2_secret, 10)?
+    vault.approve_recovery(2, new_f1_anchor, new_f2_secret, 10)?
+
+    // Cannot finalize before challenge window ends
+    let too_early = try {
+        vault.finalize_recovery(59)?
+        false
+    } catch {
+        CustodyError.RecoveryChallengeActive => true
+        _ => false
+    }
+    assert too_early
+
+    // Finalize at round 60 -> investor recovers access and claims with new 2-factor proof
+    vault.finalize_recovery(60)?
+    let new_f2_fp = derive_mfa_fingerprint(new_f2_secret, vault.mfa_nonce)
+    let unlocked = vault.claim_unlock(new_f1_preimage, new_f2_fp, 60)?
+    assert unlocked == 100_000
+}
+
+test "live primary key can veto hostile recovery during challenge window" {
+    let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 5, 1)
+    let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
+    let f2_secret = vein_types.blake3_u64_pair(0x61u8, 55, 555)
+    let vault = MfaVestingVault.new(50_000, 10, f1_anchor, f2_secret, [1, 2, 3], 2, 50)?
+
+    let attacker_anchor = vein_types.blake3_u64_pair(0x30u8, 99, 1)
+    vault.approve_recovery(1, attacker_anchor, attacker_anchor, 10)?
+    vault.cancel_recovery(f1_preimage)?
+    assert !vault.pending_recovery
 }
