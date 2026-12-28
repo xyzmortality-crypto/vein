@@ -11,6 +11,7 @@ pub enum ExecError {
     ZeroAmount,
     BalanceOverflow,
     OutOfGas,
+    CircuitBreakerTripped,
 }
 
 /// Swappable storage-read effect:
@@ -377,6 +378,51 @@ pub fn apply_batches(
     total_exec
 }
 
+/// Automated anomaly & mass-extraction circuit breaker + auto-expiring emergency pause.
+/// Stops bridge drains or mint exploits in real time before funds leave the chain.
+pub struct CircuitBreaker {
+    pub max_epoch_extraction: u64,
+    pub epoch_extracted: u64,
+    pub paused_until_round: u64,
+}
+
+pub fn CircuitBreaker.new(max_epoch_extraction: u64) -> CircuitBreaker {
+    CircuitBreaker {
+        max_epoch_extraction,
+        epoch_extracted: 0,
+        paused_until_round: 0,
+    }
+}
+
+pub fn CircuitBreaker.trigger_pause(mut cb: CircuitBreaker, current_round: u64, duration_rounds: u64) {
+    // Bounded auto-expiring pause (capped at 10,000 rounds) prevents permanent censorship
+    let bounded = if duration_rounds > 10_000 { 10_000 } else { duration_rounds }
+    cb.paused_until_round = current_round + bounded
+}
+
+pub fn CircuitBreaker.check_and_record_outflow(
+    mut cb: CircuitBreaker,
+    amount: u64,
+    current_round: u64,
+) fails { ExecError } {
+    if current_round < cb.paused_until_round {
+        fail ExecError.CircuitBreakerTripped
+    }
+    if amount > cb.max_epoch_extraction || cb.epoch_extracted > cb.max_epoch_extraction - amount {
+        cb.paused_until_round = current_round + 100
+        fail ExecError.CircuitBreakerTripped
+    }
+    cb.epoch_extracted += amount
+}
+
+/// Immutable epoch checkpoint for governance-approved rollback recovery.
+@derive(Copy, Eq)
+pub struct StateCheckpoint {
+    pub round: u64,
+    pub state_root: vein_types.Hash32,
+    pub total_executed: u64,
+}
+
 /// Compute a deterministic, order-independent BLAKE3 state root in O(N) without sorting keys.
 /// Each `(acct, bal)` entry is hashed into a 32-byte leaf digest and combined via commutative XOR,
 /// then mixed with `committed_round`, `nullifier_count`, and `commitments`.
@@ -674,4 +720,49 @@ test "security: balance overflow attack is rejected" {
         }
         assert rejected
     }
+}
+
+test "security: circuit breaker stops mass extraction and auto-pauses epoch" {
+    let cb = CircuitBreaker.new(100_000)
+    cb.check_and_record_outflow(60_000, 1)?
+
+    // Mass extraction attempt (50_000 > remaining 40_000) trips circuit breaker
+    let tripped = try {
+        cb.check_and_record_outflow(50_000, 1)?
+        false
+    } catch {
+        ExecError.CircuitBreakerTripped => true
+        _ => false
+    }
+    assert tripped
+    assert cb.paused_until_round == 101
+
+    // Even small outflow is blocked while paused
+    let still_paused = try {
+        cb.check_and_record_outflow(1, 50)?
+        false
+    } catch {
+        ExecError.CircuitBreakerTripped => true
+        _ => false
+    }
+    assert still_paused
+}
+
+test "security: emergency pause auto-expires after bounded rounds" {
+    let cb = CircuitBreaker.new(100_000)
+    cb.trigger_pause(10, 25)
+    assert cb.paused_until_round == 35
+
+    let blocked = try {
+        cb.check_and_record_outflow(100, 34)?
+        false
+    } catch {
+        ExecError.CircuitBreakerTripped => true
+        _ => false
+    }
+    assert blocked
+
+    // Resumes automatically at round 35
+    cb.check_and_record_outflow(100, 35)?
+    assert cb.epoch_extracted == 100
 }
