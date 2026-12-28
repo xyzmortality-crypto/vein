@@ -280,9 +280,79 @@ priv fn serve_http(validator_id: u64, port: u16, mut r: SimReport) needs { std.s
     }
 }
 
-pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.sys.IoError, vein_dag.DagError, vein_exec.ExecError } {
-    let r = run_sim()?
+priv layer BenchStateView: vein_exec.StateView {
+    fn get_balance(_acct: u64) -> u64 { 1_000_000 }
+    fn has_nullifier(_nf: vein_types.Hash32) -> bool { false }
+}
+
+priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, vein_exec.ExecError } {
+    let txs: Vec<vein_types.Tx> = []
+    let preimage = vein_types.blake3_u64_pair(0x30u8, 0, 1)
+    for i in 0..tx_count {
+        let mod10 = i % 10
+        if mod10 < 6 {
+            let from = (i * 2) + 1
+            let to = (i * 2) + 2
+            txs.push(vein_types.Tx {
+                id: i + 1,
+                footprint: vein_types.EffectFootprint { reads: [from], writes: [from, to], deltas: [] },
+                op: .Transfer { from, to, amount: 10 },
+                auth: .HashChainPQ { key_id: 0, preimage },
+                is_exosome: false,
+            })
+        } else if mod10 < 9 {
+            txs.push(vein_types.Tx {
+                id: i + 1,
+                footprint: vein_types.EffectFootprint { reads: [], writes: [], deltas: [999] },
+                op: .HotDelta { key: 999, delta: 1i64 },
+                auth: .HashChainPQ { key_id: 0, preimage },
+                is_exosome: false,
+            })
+        } else {
+            let asset = vein_types.mint_asset(0, 100)
+            let sec = vein_exosome.ExosomeSecret { sk: 100 + i, blinding: 5000 + i }
+            txs.push(vein_exosome.encapsulate_asset(
+                i + 1,
+                move asset,
+                sec,
+                9000 + i,
+                .PqStarkBatch { batch_id: 1 },
+            ))
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let lanes = vein_exec.partition_lanes(txs)
+    let lane_count = lanes.len()
+    let balances = Map.new<u64, u64>()
+    let nullifiers = Set.new<vein_types.Hash32>()
+    let commitments: Vec<vein_types.Hash32> = []
+    let executed: u64 = 0
+
+    provide { BenchStateView, PqSigVerifier, DevnetGasMeter } {
+        let batches: Vec<vein_exec.StateDeltaBatch> = []
+        for lane in lanes {
+            batches.push(vein_exec.execute_lane(lane)?)
+        }
+        executed = vein_exec.apply_batches(batches, mut balances, mut nullifiers, mut commitments)?
+    }
+    let _root = vein_exec.compute_state_root(1, balances, nullifiers.len(), commitments)
+    let t1 = std.sys.Clock.now()
+
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let elapsed_ms = elapsed_ns / 1_000_000
+    let tps = (executed * 1_000_000_000) / elapsed_ns
+    std.sys.Stdio.write_out("vein-bench: txs=$executed lanes=$lane_count elapsed_ms=$elapsed_ms throughput_tps=$tps\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, vein_dag.DagError, vein_exec.ExecError } {
     let args = std.os.args()
+    if args.len() >= 1 && args[0] == "--bench" {
+        let n = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 10_000 } else { 10_000 }
+        run_bench(n)?
+        return ()
+    }
+    let r = run_sim()?
     if args.len() >= 1 && args[0] == "--serve" {
         let vid = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         let port_u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 8080 } else { 8080 }

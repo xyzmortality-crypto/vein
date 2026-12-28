@@ -100,29 +100,45 @@ priv fn has_write_conflict(a: vein_types.Tx, b: vein_types.Tx) -> bool {
     false
 }
 
-/// Partition transactions into conflict-free parallel lanes.
+/// Partition transactions into conflict-free parallel lanes in O(N * lanes) using per-lane sets.
 /// - Public txs with disjoint `reads`/`writes` share a lane.
 /// - Commutative `deltas` (hot accounts) never conflict and pack into the same lane.
 /// - `is_exosome` txs are routed to a dedicated Exosome batch-proof lane.
 pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
     let lanes: Vec<Lane> = []
-    let exosomes: Vec<vein_types.Tx> = []
+    let lane_reads: Vec<Set<u64>> = []
+    let lane_writes: Vec<Set<u64>> = []
+    let shielded_txs: Vec<vein_types.Tx> = []
 
     for tx in txs {
         if tx.is_exosome {
-            exosomes.push(tx.clone())
+            shielded_txs.push(tx.clone())
             continue
         }
         let placed = false
         for i in 0..lanes.len() {
             let conflict = false
-            for j in 0..lanes[i].txs.len() {
-                if has_write_conflict(lanes[i].txs[j], tx) {
+            for w in tx.footprint.writes {
+                if lane_writes[i].contains(w) || lane_reads[i].contains(w) {
                     conflict = true
                     break
                 }
             }
             if !conflict {
+                for r in tx.footprint.reads {
+                    if lane_writes[i].contains(r) {
+                        conflict = true
+                        break
+                    }
+                }
+            }
+            if !conflict {
+                for w in tx.footprint.writes {
+                    let _ = lane_writes[i].insert(w)
+                }
+                for r in tx.footprint.reads {
+                    let _ = lane_reads[i].insert(r)
+                }
                 lanes[i].txs.push(tx.clone())
                 placed = true
                 break
@@ -130,13 +146,23 @@ pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
         }
         if !placed {
             let id = lanes.len()
+            let rset = Set.new<u64>()
+            let wset = Set.new<u64>()
+            for w in tx.footprint.writes {
+                let _ = wset.insert(w)
+            }
+            for r in tx.footprint.reads {
+                let _ = rset.insert(r)
+            }
+            lane_reads.push(move rset)
+            lane_writes.push(move wset)
             lanes.push(Lane { lane_id: id, txs: [tx.clone()] })
         }
     }
 
-    if !exosomes.is_empty() {
+    if !shielded_txs.is_empty() {
         let id = lanes.len()
-        lanes.push(Lane { lane_id: id, txs: move exosomes })
+        lanes.push(Lane { lane_id: id, txs: move shielded_txs })
     }
     move lanes
 }

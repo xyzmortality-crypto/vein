@@ -136,6 +136,6 @@ High-value tasks organized across 8 workstreams to take Vein from devnet prototy
 - [ ] 115. Public Block Explorer web UI (blocks, txs, Exosomes, bridge status)
 - [ ] 116. Automated testnet faucet with rate-limiting
 - [ ] 117. Continuous property & fuzz testing (`blood test --fuzz`) in CI
-- [ ] 118. Performance benchmarking harness (`blood bench` TPS & p99 latency)
+- [x] 118. Performance benchmarking harness (`vein-node --bench` TPS & latency)
 - [ ] 119. External third-party security audit & bug bounty launch
 - [ ] 120. Public incentivized testnet & mainnet genesis ceremony
