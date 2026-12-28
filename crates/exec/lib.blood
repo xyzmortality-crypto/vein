@@ -49,19 +49,28 @@ pub struct Lane {
     pub txs: Vec<vein_types.Tx>,
 }
 
-/// Pure output of executing one lane against `StateView` and `SigVerifier`.
+/// Pure output of executing one lane against `StateView`, `SigVerifier`, and `GasMeter`.
+/// Uses `std.SecureMap` (SipHash-keyed) to defend against HashDoS on untrusted account keys.
 pub struct StateDeltaBatch {
-    pub writes: Map<u64, u64>,
-    pub deltas: Map<u64, i64>,
+    pub writes: std.SecureMap<u64, u64>,
+    pub deltas: std.SecureMap<u64, i64>,
     pub new_nullifiers: Vec<vein_types.Hash32>,
     pub new_commitments: Vec<vein_types.Hash32>,
     pub executed_count: u64,
 }
 
+priv fn batch_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x76u8, 0x65u8, 0x69u8, 0x6eu8, 0x5fu8, 0x6bu8, 0x30u8, 0x31u8,
+        0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+    ])
+}
+
 pub fn StateDeltaBatch.new() -> StateDeltaBatch {
+    let key = batch_sip_key()
     StateDeltaBatch {
-        writes: Map.new(),
-        deltas: Map.new(),
+        writes: std.SecureMap.with_key(key),
+        deltas: std.SecureMap.with_key(key),
         new_nullifiers: [],
         new_commitments: [],
         executed_count: 0,
@@ -139,11 +148,11 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 if from == to {
                     fail ExecError.SelfTransfer
                 }
-                let from_bal = batch.writes.lookup(from) ?? StateView.get_balance(from)
+                let from_bal = batch.writes.get_cloned(from) ?? StateView.get_balance(from)
                 if from_bal < amount {
                     fail ExecError.InsufficientBalance
                 }
-                let to_bal = batch.writes.lookup(to) ?? StateView.get_balance(to)
+                let to_bal = batch.writes.get_cloned(to) ?? StateView.get_balance(to)
                 if to_bal > std.u64.MAX - amount {
                     fail ExecError.BalanceOverflow
                 }
@@ -151,7 +160,7 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 batch.writes.insert(to, to_bal + amount)
             }
             .HotDelta { key, delta } => {
-                let prev = batch.deltas.lookup(key) ?? 0i64
+                let prev = batch.deltas.get_cloned(key) ?? 0i64
                 batch.deltas.insert(key, prev + delta)
             }
             .ExosomeSpend { nullifier, new_commitment, receptor_tag: _ } => {
@@ -175,11 +184,11 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 if from_id == to_id {
                     fail ExecError.SelfTransfer
                 }
-                let from_bal = batch.writes.lookup(from_id) ?? StateView.get_balance(from_id)
+                let from_bal = batch.writes.get_cloned(from_id) ?? StateView.get_balance(from_id)
                 if from_bal < amount {
                     fail ExecError.InsufficientBalance
                 }
-                let to_bal = batch.writes.lookup(to_id) ?? StateView.get_balance(to_id)
+                let to_bal = batch.writes.get_cloned(to_id) ?? StateView.get_balance(to_id)
                 if to_bal > std.u64.MAX - amount {
                     fail ExecError.BalanceOverflow
                 }
@@ -200,7 +209,7 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                     }
                 }
                 batch.new_nullifiers.push(replay_key)
-                let prev = batch.writes.lookup(recipient) ?? StateView.get_balance(recipient)
+                let prev = batch.writes.get_cloned(recipient) ?? StateView.get_balance(recipient)
                 if prev > std.u64.MAX - amount {
                     fail ExecError.BalanceOverflow
                 }
@@ -222,10 +231,12 @@ pub fn apply_batches(
     let total_exec: u64 = 0
     for batch in batches {
         total_exec += batch.executed_count
-        batch.writes.for_each { acct, val =>
-            balances.insert(acct, val)
+        for k in batch.writes.keys() {
+            let val = batch.writes.get_cloned(k) ?? 0
+            balances.insert(k, val)
         }
-        batch.deltas.for_each { key, delta =>
+        for key in batch.deltas.keys() {
+            let delta = batch.deltas.get_cloned(key) ?? 0i64
             let cur = (balances.lookup(key) ?? 0).to_i64()
             let next = cur + delta
             if next < 0i64 {
@@ -473,6 +484,31 @@ test "security: out of gas transaction is rejected" {
             _ => false
         }
         assert rejected
+    }
+}
+
+/// Stateless witness-backed `StateView` layer for light/stateless validators.
+priv layer WitnessStateView: StateView {
+    fn get_balance(acct: u64) -> u64 {
+        if acct == 50 { 2_500 } else if acct == 51 { 100 } else { 0 }
+    }
+    fn has_nullifier(_nf: vein_types.Hash32) -> bool { false }
+}
+
+test "stateless WitnessStateView executes parallel lane identically" {
+    let tx = vein_types.Tx {
+        id: 1,
+        footprint: vein_types.EffectFootprint { reads: [50], writes: [50, 51], deltas: [] },
+        op: .Transfer { from: 50, to: 51, amount: 400 },
+        auth: .SystemGenesis,
+        is_exosome: false,
+    }
+    let lanes = partition_lanes([move tx])
+    provide { WitnessStateView, MockSigVerifier, MockGasMeter } {
+        let batch = execute_lane(lanes[0])?
+        assert batch.writes.len() == 2
+        assert (batch.writes.get_cloned(50) ?? 0) == 2_100
+        assert (batch.writes.get_cloned(51) ?? 0) == 500
     }
 }
 

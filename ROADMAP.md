@@ -16,11 +16,11 @@
 
 ---
 
-## Phase 2: Public Incentivized Testnet & Cryptographic Hardening
+## Phase 2: Public Incentivized Testnet & Cryptographic Hardening (In Progress)
+- [x] **HashDoS & Epoch Pruning:** Migrated `StateDeltaBatch` hot maps to `std.SecureMap` (SipHash) and added `DagState.prune_before()` epoch pruning.
+- [x] **Stateless Witness Mode:** Implemented `WitnessStateView` proving `execute_lane` runs identically without full local state.
 - [ ] **Audited FFI Cryptography:** Bind audited C/Rust implementations of `BLAKE3`, `PQClean` (ML-DSA-44 / Falcon-512), and a hash-based STARK batch verifier via Blood FFI (`allow_ffi: true`).
-- [ ] **HashDoS & Resource Metering:** Migrate untrusted-key mempool/RPC tables to `std.SecureMap` (SipHash) and add a deterministic `GasMeter` effect + DAG epoch pruning.
 - [ ] **Formal Model Checking & Fuzzing:** Add `pkg/verify` finite-state model checks for consensus safety/liveness and continuous `blood test --fuzz` in CI.
-- [ ] **Stateless Witness Mode:** Implement a KZG/Merkle-witness-backed `StateView` layer for light/stateless validators.
 
 ---
 

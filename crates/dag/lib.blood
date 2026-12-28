@@ -187,6 +187,42 @@ pub fn DagState.try_commit(mut dag: DagState) -> Vec<vein_types.Tx> {
     move newly_committed
 }
 
+/// Prune committed vertices strictly older than `keep_from_round` (and `< committed_round`)
+/// to bound validator memory usage across long-running epochs.
+pub fn DagState.prune_before(mut dag: DagState, keep_from_round: u64) -> u64 {
+    let kept: Vec<DagVertex> = []
+    let pruned: u64 = 0
+    for v in dag.vertices {
+        if v.round < keep_from_round && v.round < dag.committed_round {
+            pruned += 1
+        } else {
+            kept.push(v.clone())
+        }
+    }
+    dag.vertices = move kept
+    pruned
+}
+
+test "dag epoch pruning drops committed old rounds and preserves recent rounds" {
+    let dag = DagState.new(4)
+    for a in 0..4u64 {
+        dag.insert_vertex(make_vertex(0, a, [], []))?
+    }
+    let r0 = round_refs(dag, 0)
+    for a in 0..4u64 {
+        dag.insert_vertex(make_vertex(1, a, r0.clone(), []))?
+    }
+    let r1 = round_refs(dag, 1)
+    for a in 0..4u64 {
+        dag.insert_vertex(make_vertex(2, a, r1.clone(), []))?
+    }
+    let _ = dag.try_commit()
+    assert dag.committed_round == 1
+    let pruned = dag.prune_before(1)
+    assert pruned == 4
+    assert dag.vertices.len() == 8
+}
+
 priv fn round_refs(dag: DagState, r: u64) -> Vec<VertexRef> {
     let refs: Vec<VertexRef> = []
     for v in dag.vertices {
