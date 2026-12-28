@@ -57,9 +57,12 @@ See [`sdk/`](sdk/README.md) for `VeinClient`, `genesisHash` provenance verificat
 
 ---
 
-## Provenance & Verification
+## Provenance, Security & Docs
 
-See [PROVENANCE.md](PROVENANCE.md) for toolchain pins, `SHA256SUMS.txt` verification, and SLSA build attestation details.
+- [WHITEPAPER.md](WHITEPAPER.md) — Protocol architecture, linear-type safety, PQC design, and `Exosome` privacy.
+- [ROADMAP.md](ROADMAP.md) — Phased path from devnet prototype to audited mainnet.
+- [SECURITY.md](SECURITY.md) — MITRE ATT&CK®, known exploit, and CVE mitigation matrix.
+- [PROVENANCE.md](PROVENANCE.md) — Toolchain pins, `SHA256SUMS.txt` verification, and SLSA build attestation details.
 
 ## License
 
