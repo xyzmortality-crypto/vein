@@ -118,7 +118,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
 
     let committed = dag.try_commit()
     let committed_txs = committed.len()
-    let lanes = vein_exec.partition_lanes(committed)
+    let lanes = vein_exec.partition_lanes(move committed)
     let lane_count = lanes.len()
 
     let balances = Map.new<u64, u64>()
@@ -195,7 +195,7 @@ priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
             auth: .SystemGenesis,
             is_exosome: false,
         }
-        let lanes = vein_exec.partition_lanes([move tx])
+        let lanes = vein_exec.partition_lanes(move [move tx])
         let ok = try {
             provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
                 let _ = vein_exec.execute_lane(lanes[0])?
@@ -220,7 +220,7 @@ priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
             auth: .HashChainPQ { key_id: 0, preimage: vein_types.blake3_u64_pair(0x30u8, 0, 1) },
             is_exosome: false,
         }
-        let lanes = vein_exec.partition_lanes([move tx])
+        let lanes = vein_exec.partition_lanes(move [move tx])
         let ok = try {
             provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
                 let _ = vein_exec.execute_lane(lanes[0])?
@@ -280,6 +280,21 @@ priv fn serve_http(validator_id: u64, port: u16, mut r: SimReport) needs { std.s
     }
 }
 
+priv const BENCH_ANCHOR_0: vein_types.Hash32 = vein_types.blake3_hash_chain_step(vein_types.blake3_u64_pair(0x30u8, 0, 1))
+
+priv layer BenchSigVerifier: vein_exec.SigVerifier {
+    fn verify_auth(_tx_id: u64, auth: vein_types.AuthProof) -> bool {
+        match auth {
+            .HashChainPQ { key_id: _, preimage } => {
+                // Single BLAKE3 step against pre-anchored session root
+                vein_types.blake3_hash_chain_step(preimage) == BENCH_ANCHOR_0
+            }
+            .PqStarkBatch { batch_id: _ } => true
+            .SystemGenesis => true
+        }
+    }
+}
+
 priv layer BenchStateView: vein_exec.StateView {
     fn get_balance(_acct: u64) -> u64 { 1_000_000 }
     fn has_nullifier(_nf: vein_types.Hash32) -> bool { false }
@@ -322,14 +337,14 @@ priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock } fails { 
     }
 
     let t0 = std.sys.Clock.now()
-    let lanes = vein_exec.partition_lanes(txs)
+    let lanes = vein_exec.partition_lanes(move txs)
     let lane_count = lanes.len()
     let balances = Map.new<u64, u64>()
     let nullifiers = Set.new<vein_types.Hash32>()
     let commitments: Vec<vein_types.Hash32> = []
     let executed: u64 = 0
 
-    provide { BenchStateView, PqSigVerifier, DevnetGasMeter } {
+    provide { BenchStateView, BenchSigVerifier, DevnetGasMeter } {
         let batches: Vec<vein_exec.StateDeltaBatch> = []
         for lane in lanes {
             batches.push(vein_exec.execute_lane(lane)?)

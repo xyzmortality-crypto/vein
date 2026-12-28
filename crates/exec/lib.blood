@@ -100,22 +100,21 @@ priv fn has_write_conflict(a: vein_types.Tx, b: vein_types.Tx) -> bool {
     false
 }
 
-/// Partition transactions into conflict-free parallel lanes in O(N * lanes) using per-lane sets.
-/// - Public txs with disjoint `reads`/`writes` share a lane.
-/// - Commutative `deltas` (hot accounts) never conflict and pack into the same lane.
-/// - `is_exosome` txs are routed to a dedicated Exosome batch-proof lane.
-pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
+/// Partition transactions into conflict-free parallel lanes in O(N * lanes) using per-lane sets,
+/// moving each `Tx` without cloning its `EffectFootprint` vectors.
+pub fn partition_lanes(move txs: Vec<vein_types.Tx>) -> Vec<Lane> {
     let lanes: Vec<Lane> = []
     let lane_reads: Vec<Set<u64>> = []
     let lane_writes: Vec<Set<u64>> = []
     let shielded_txs: Vec<vein_types.Tx> = []
 
-    for tx in txs {
+    while !txs.is_empty() {
+        let tx = txs.pop() ?? break
         if tx.is_exosome {
-            shielded_txs.push(tx.clone())
+            shielded_txs.push(move tx)
             continue
         }
-        let placed = false
+        let found_lane: Option<u64> = .None
         for i in 0..lanes.len() {
             let conflict = false
             for w in tx.footprint.writes {
@@ -139,24 +138,26 @@ pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
                 for r in tx.footprint.reads {
                     let _ = lane_reads[i].insert(r)
                 }
-                lanes[i].txs.push(tx.clone())
-                placed = true
+                found_lane = .Some(i)
                 break
             }
         }
-        if !placed {
-            let id = lanes.len()
-            let rset = Set.new<u64>()
-            let wset = Set.new<u64>()
-            for w in tx.footprint.writes {
-                let _ = wset.insert(w)
+        match found_lane {
+            .Some(idx) => lanes[idx].txs.push(move tx)
+            .None => {
+                let id = lanes.len()
+                let rset = Set.new<u64>()
+                let wset = Set.new<u64>()
+                for w in tx.footprint.writes {
+                    let _ = wset.insert(w)
+                }
+                for r in tx.footprint.reads {
+                    let _ = rset.insert(r)
+                }
+                lane_reads.push(move rset)
+                lane_writes.push(move wset)
+                lanes.push(Lane { lane_id: id, txs: [move tx] })
             }
-            for r in tx.footprint.reads {
-                let _ = rset.insert(r)
-            }
-            lane_reads.push(move rset)
-            lane_writes.push(move wset)
-            lanes.push(Lane { lane_id: id, txs: [tx.clone()] })
         }
     }
 
@@ -378,7 +379,7 @@ test "hot deltas pack into one lane and aggregate commutatively with PQ hash-cha
             is_exosome: false,
         })
     }
-    let lanes = partition_lanes(txs)
+    let lanes = partition_lanes(move txs)
     assert lanes.len() == 1
 
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
@@ -404,7 +405,7 @@ test "invalid PQ hash-chain preimage is rejected" {
         auth: .HashChainPQ { key_id: 1, preimage: bad_preimage },
         is_exosome: false,
     }
-    let lanes = partition_lanes([move tx])
+    let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
@@ -437,7 +438,7 @@ test "duplicate exosome nullifier is rejected" {
             is_exosome: true,
         },
     ]
-    let lanes = partition_lanes(txs)
+    let lanes = partition_lanes(move txs)
     assert lanes.len() == 1
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
@@ -459,7 +460,7 @@ test "security: self-transfer inflation attack is rejected" {
         auth: .SystemGenesis,
         is_exosome: false,
     }
-    let lanes = partition_lanes([move tx])
+    let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
@@ -490,7 +491,7 @@ test "security: bridge deposit replay attack is rejected" {
             is_exosome: false,
         },
     ]
-    let lanes = partition_lanes(txs)
+    let lanes = partition_lanes(move txs)
     assert lanes.len() == 1
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
@@ -514,7 +515,7 @@ test "security: out of gas transaction is rejected" {
         auth: .PqStarkBatch { batch_id: 1 },
         is_exosome: true,
     }
-    let lanes = partition_lanes([move tx])
+    let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, StrictSmallGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
@@ -543,7 +544,7 @@ test "stateless WitnessStateView executes parallel lane identically" {
         auth: .SystemGenesis,
         is_exosome: false,
     }
-    let lanes = partition_lanes([move tx])
+    let lanes = partition_lanes(move [move tx])
     provide { WitnessStateView, MockSigVerifier, MockGasMeter } {
         let batch = execute_lane(lanes[0])?
         assert batch.writes.len() == 2
@@ -562,7 +563,7 @@ test "security: balance overflow attack is rejected" {
         auth: .SystemGenesis,
         is_exosome: false,
     }
-    let lanes = partition_lanes([move tx])
+    let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
