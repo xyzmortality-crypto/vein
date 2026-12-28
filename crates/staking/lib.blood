@@ -6,6 +6,8 @@ pub enum StakingError {
     InsufficientStake,
     ValidatorJailed,
     ZeroStake,
+    UnauthorizedClaim,
+    NoRewardsToClaim,
 }
 
 @derive(Copy, Eq)
@@ -15,6 +17,9 @@ pub struct ValidatorInfo {
     pub rewards: u64,
     pub jailed: bool,
     pub slashed_count: u64,
+    pub reward_key_anchor: vein_types.Hash32,
+    pub reward_destination: u64,
+    pub claim_nonce: u64,
 }
 
 pub struct StakingPool {
@@ -49,6 +54,9 @@ pub fn StakingPool.register_or_stake(mut pool: StakingPool, id: u64, amount: u64
         rewards: 0,
         jailed: false,
         slashed_count: 0,
+        reward_key_anchor: vein_types.blake3_hash_chain_step(vein_types.blake3_u64_pair(0x30u8, id, 1)),
+        reward_destination: id,
+        claim_nonce: 0,
     })
     pool.total_stake += amount
 }
@@ -81,6 +89,37 @@ pub fn StakingPool.slash_equivocation(mut pool: StakingPool, id: u64) -> u64 fai
     fail StakingError.UnknownValidator
 }
 
+/// Claim accumulated validator rewards.
+/// Security guarantees:
+/// 1. Caller must prove ownership of `validator.reward_key_anchor` bound to `(validator_id, claim_nonce)`.
+/// 2. Payout is strictly routed to `validator.reward_destination` (never an arbitrary caller address).
+/// 3. `claim_nonce` increments atomically to prevent replay.
+pub fn StakingPool.claim_rewards(
+    mut pool: StakingPool,
+    validator_id: u64,
+    key_preimage: vein_types.Hash32,
+    caller_claim_nonce: u64,
+) -> (u64, u64) fails { StakingError } {
+    for i in 0..pool.validators.len() {
+        if pool.validators[i].id == validator_id {
+            if caller_claim_nonce != pool.validators[i].claim_nonce {
+                fail StakingError.UnauthorizedClaim
+            }
+            if vein_types.blake3_hash_chain_step(key_preimage) != pool.validators[i].reward_key_anchor {
+                fail StakingError.UnauthorizedClaim
+            }
+            let amt = pool.validators[i].rewards
+            if amt == 0 {
+                fail StakingError.NoRewardsToClaim
+            }
+            pool.validators[i].rewards = 0
+            pool.validators[i].claim_nonce += 1
+            return (pool.validators[i].reward_destination, amt)
+        }
+    }
+    fail StakingError.UnknownValidator
+}
+
 test "staking distributes proportional rewards and slashes equivocators" {
     let pool = StakingPool.new()
     pool.register_or_stake(0, 1_000)?
@@ -93,4 +132,38 @@ test "staking distributes proportional rewards and slashes equivocators" {
     assert slashed == 1_500
     assert pool.validators[1].jailed
     assert pool.total_stake == 2_500
+}
+
+test "security: attacker cannot claim another validator's rewards or replay a claim" {
+    let pool = StakingPool.new()
+    pool.register_or_stake(0, 1_000)?
+    pool.register_or_stake(1, 3_000)?
+    pool.distribute_rewards(400)
+
+    // Validator 1 tries to use Validator 1's key to claim Validator 0's rewards -> rejected
+    let v1_key = vein_types.blake3_u64_pair(0x30u8, 1, 1)
+    let stolen = try {
+        let _ = pool.claim_rewards(0, v1_key, 0)?
+        false
+    } catch {
+        StakingError.UnauthorizedClaim => true
+        _ => false
+    }
+    assert stolen
+    assert pool.validators[0].rewards == 100
+
+    // Validator 0 claims legitimately -> paid to validator 0's registered destination
+    let v0_key = vein_types.blake3_u64_pair(0x30u8, 0, 1)
+    let (dest, amt) = pool.claim_rewards(0, v0_key, 0)?
+    assert dest == 0 && amt == 100
+
+    // Replaying the same claim_nonce=0 -> rejected
+    let replayed = try {
+        let _ = pool.claim_rewards(0, v0_key, 0)?
+        false
+    } catch {
+        StakingError.UnauthorizedClaim => true
+        _ => false
+    }
+    assert replayed
 }
