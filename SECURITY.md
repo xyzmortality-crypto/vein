@@ -47,7 +47,22 @@
 
 ---
 
-## 4. Pre-Mainnet Hardening Checklist
+## 4. Immunefi Top 10 Web3 Vulnerability Cross-Reference
+
+1. **Improper Input Validation:** `ZeroAmount`, `ZeroInput`, `InvalidDigest`, `UnknownParent`, `http_response_for` allowlist (**Implemented & Tested**).
+2. **Incorrect Calculation:** `DenomMismatch`, `AmountOverflow`, `BalanceOverflow`, `SelfTransfer` (**Implemented & Tested**).
+3. **Oracle / Price Manipulation:** `SlippageExceeded` in `vein_dex`; **TWAP / medianized oracle feeds** tracked for lending/perps mainnet.
+4. **Weak Access Control:** `ThresholdVault`, `MfaVestingVault` (2FA + device/geo hashes), `CompliancePolicy`, `StakingPool.claim_rewards` (**Implemented & Tested**).
+5. **Replay / Signature Malleability:** `DuplicateBridgeNonce`, `DuplicateNullifier`, `claim_nonce`, `mfa_nonce`, `ClonedCounterDetected` (**Implemented & Tested**).
+6. **Rounding Errors:** `vein_dex` ceiling fee rounding + `ZeroOutput` guard (**Implemented & Tested**).
+7. **Reentrancy:** Eliminated by `linear struct Asset` and absence of ambient mutable contract state (**Mitigated by Language**).
+8. **Frontrunning / MEV:** `CommitRevealBeacon` for unbiased RNG; encrypted/threshold mempool ordering tracked for DEX mainnet.
+9. **Business Logic / Flash-Loan Governance:** `Proposal.snapshot_round` (`FlashLoanVoteRejected`) + `eta_round` timelock (**Implemented & Tested**).
+10. **Trusting Trust / Infrastructure & Keys:** SLSA CI provenance, non-root `read_only` containers, `assertSafeOrigin`, `guardTransactionIntent`, 256-bit salts (**Implemented**; audited FFI crypto tracked for mainnet).
+
+---
+
+## 5. Pre-Mainnet Hardening Checklist
 
 Before inviting external stake or real value:
 1. Replace pre-alpha `std.hash.blake3` and stubbed `PqStarkBatch` checks with **audited C/Rust FFI** (`BLAKE3`, `PQClean` ML-DSA-44 / Falcon-512, and a real hash-based STARK verifier).
