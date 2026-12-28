@@ -43,6 +43,7 @@
 | **Validator Reward Redirect** | Attacker attempts to claim another validator's rewards | `StakingPool.claim_rewards` requires `reward_key_anchor`, `claim_nonce`, and pays strictly to pre-registered `reward_destination` | **Implemented & Tested** |
 | **Mass Extraction / Automated Drain** | High-speed exploit drains bridge or treasury before human response | `CircuitBreaker` caps per-epoch outflow (`max_epoch_extraction`) and auto-freezes outflows; `StateCheckpoint` supports governance rollback | **Implemented & Tested** |
 | **Browser Drainer Links & Phishing** | Malicious dApp tricks user into 100% wallet drain, punycode phishing, or takeover ops | `@vein-chain/sdk` enforces `assertSafeOrigin` (blocks `xn--` / HTTP), `guardTransactionIntent` (blocks >=90% drains & takeover ops), and origin-bound `QuickSession` allowlists | **Implemented (SDK)** |
+| **Device Cloning, SIM Swaps & Geo/IP Spoofing** | Cloned software keys, SIM swaps, or foreign IP/device takeovers | Zero SMS/phone recovery; `MfaVestingVault` enforces opaque `enrolled_device_id` (serial+enclave hash), monotonic `last_device_counter`, and `enrolled_geo_ip` hold (`TelemetryAnomalyHold`) without exposing raw serials/IPs/geo on public endpoints | **Implemented & Tested** |
 
 ---
 

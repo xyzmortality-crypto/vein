@@ -15,6 +15,9 @@ pub enum CustodyError {
     NothingToClaim,
     TargetNotAllowlisted,
     VelocityLimitExceeded,
+    DeviceMismatch,
+    ClonedCounterDetected,
+    TelemetryAnomalyHold,
 }
 
 /// Institutional M-of-N threshold custody vault with timelock enforcement.
@@ -132,14 +135,39 @@ pub fn derive_mfa_fingerprint(device_secret: vein_types.Hash32, mfa_nonce: u64) 
     vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
 }
 
-/// On-chain MFA-protected vesting vault with time-delayed guardian recovery
-/// so early investors/users prove 2-factor identity on unlock and never get locked out.
+/// Derive an opaque hardware-serial + enclave commitment (`H(0x71 || serial_hash || enclave_id || salt)`).
+/// Raw serial numbers never appear on-chain or in public endpoints.
+pub fn derive_device_id_hash(serial_hash: vein_types.Hash32, enclave_id: u64, salt: u64) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(49)
+    buf.push_byte(0x71u8)
+    buf.push_bytes(serial_hash.bytes)
+    buf.push_u64_le(enclave_id)
+    buf.push_u64_le(salt)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// Derive an opaque IP + geolocation commitment (`H(0x72 || ip_hash || geo_region || salt)`).
+/// Raw IP addresses and geolocation coordinates are never stored in plaintext or exposed publicly.
+pub fn derive_geo_ip_hash(ip_hash: vein_types.Hash32, geo_region_code: u64, salt: u64) -> vein_types.Hash32 {
+    let buf = std.bytes.Bytes.with_capacity(49)
+    buf.push_byte(0x72u8)
+    buf.push_bytes(ip_hash.bytes)
+    buf.push_u64_le(geo_region_code)
+    buf.push_u64_le(salt)
+    vein_types.Hash32 { bytes: std.hash.blake3(buf.view_of()) }
+}
+
+/// On-chain MFA-protected vesting vault with time-delayed guardian recovery,
+/// hardware device-ID enforcement, monotonic anti-clone counter, and opaque geo/IP anomaly holds.
 pub struct MfaVestingVault {
     pub total_allocation: u64,
     pub claimed: u64,
     pub unlock_round: u64,
     pub factor1_anchor: vein_types.Hash32,
     pub factor2_device_secret: vein_types.Hash32,
+    pub enrolled_device_id: vein_types.Hash32,
+    pub enrolled_geo_ip: vein_types.Hash32,
+    pub last_device_counter: u64,
     pub mfa_nonce: u64,
     pub guardians: Vec<u64>,
     pub recovery_threshold: u64,
@@ -156,6 +184,8 @@ pub fn MfaVestingVault.new(
     unlock_round: u64,
     factor1_anchor: vein_types.Hash32,
     factor2_device_secret: vein_types.Hash32,
+    enrolled_device_id: vein_types.Hash32,
+    enrolled_geo_ip: vein_types.Hash32,
     guardians: Vec<u64>,
     recovery_threshold: u64,
     recovery_delay_rounds: u64,
@@ -169,6 +199,9 @@ pub fn MfaVestingVault.new(
         unlock_round,
         factor1_anchor,
         factor2_device_secret,
+        enrolled_device_id,
+        enrolled_geo_ip,
+        last_device_counter: 0,
         mfa_nonce: 0,
         guardians: guardians.clone(),
         recovery_threshold,
@@ -181,13 +214,19 @@ pub fn MfaVestingVault.new(
     }
 }
 
-/// Claim vested allocation by proving BOTH:
+/// Claim vested allocation by proving:
 /// - Factor 1: valid `HashChainPQ` preimage matching `factor1_anchor`
-/// - Factor 2: valid salted device/WebAuthn fingerprint matching `derive_mfa_fingerprint(device_secret, mfa_nonce)`
+/// - Factor 2: valid salted device/WebAuthn fingerprint
+/// - Device ID: opaque hardware serial/enclave commitment matching `enrolled_device_id`
+/// - Anti-clone counter: strictly monotonic `device_counter > last_device_counter`
+/// - Geo/IP context: opaque IP+geo commitment matching `enrolled_geo_ip`
 pub fn MfaVestingVault.claim_unlock(
     mut v: MfaVestingVault,
     factor1_preimage: vein_types.Hash32,
     factor2_fingerprint: vein_types.Hash32,
+    device_id_hash: vein_types.Hash32,
+    geo_ip_hash: vein_types.Hash32,
+    device_counter: u64,
     current_round: u64,
 ) -> u64 fails { CustodyError } {
     if current_round < v.unlock_round {
@@ -203,8 +242,18 @@ pub fn MfaVestingVault.claim_unlock(
     if factor2_fingerprint != expected_f2 {
         fail CustodyError.MfaVerificationFailed
     }
+    if device_id_hash != v.enrolled_device_id {
+        fail CustodyError.DeviceMismatch
+    }
+    if device_counter <= v.last_device_counter {
+        fail CustodyError.ClonedCounterDetected
+    }
+    if geo_ip_hash != v.enrolled_geo_ip {
+        fail CustodyError.TelemetryAnomalyHold
+    }
     let amount = v.total_allocation - v.claimed
     v.claimed = v.total_allocation
+    v.last_device_counter = device_counter
     v.mfa_nonce += 1
     amount
 }
@@ -375,19 +424,54 @@ test "MFA vesting vault requires both factors and supports guardian recovery wit
     let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 1, 1)
     let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
     let f2_secret = vein_types.blake3_u64_pair(0x61u8, 99, 777)
+    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1001, 2002), 7, 42)
+    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 192, 168), 840, 42)
 
-    let vault = MfaVestingVault.new(100_000, 10, f1_anchor, f2_secret, [1, 2, 3], 2, 50)?
+    let vault = MfaVestingVault.new(100_000, 10, f1_anchor, f2_secret, dev_id, geo_ip, [1, 2, 3], 2, 50)?
 
     // Single-factor attempt (wrong Factor 2 fingerprint) is rejected
     let bad_f2 = derive_mfa_fingerprint(vein_types.blake3_u64_pair(0x61u8, 0, 0), 0)
     let rejected = try {
-        let _ = vault.claim_unlock(f1_preimage, bad_f2, 10)?
+        let _ = vault.claim_unlock(f1_preimage, bad_f2, dev_id, geo_ip, 1, 10)?
         false
     } catch {
         CustodyError.MfaVerificationFailed => true
         _ => false
     }
     assert rejected
+
+    // Wrong hardware serial / device ID is rejected
+    let good_f2 = derive_mfa_fingerprint(f2_secret, 0)
+    let wrong_dev = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 9999, 9999), 8, 42)
+    let dev_rejected = try {
+        let _ = vault.claim_unlock(f1_preimage, good_f2, wrong_dev, geo_ip, 1, 10)?
+        false
+    } catch {
+        CustodyError.DeviceMismatch => true
+        _ => false
+    }
+    assert dev_rejected
+
+    // Stale/cloned hardware counter (0 <= 0) is rejected
+    let clone_rejected = try {
+        let _ = vault.claim_unlock(f1_preimage, good_f2, dev_id, geo_ip, 0, 10)?
+        false
+    } catch {
+        CustodyError.ClonedCounterDetected => true
+        _ => false
+    }
+    assert clone_rejected
+
+    // Foreign IP / geolocation triggers security hold
+    let foreign_geo = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 10, 20), 999, 42)
+    let geo_held = try {
+        let _ = vault.claim_unlock(f1_preimage, good_f2, dev_id, foreign_geo, 1, 10)?
+        false
+    } catch {
+        CustodyError.TelemetryAnomalyHold => true
+        _ => false
+    }
+    assert geo_held
 
     // Simulate lost primary key -> 2-of-3 guardians initiate recovery at round 10 (delay 50 -> round 60)
     let new_f1_preimage = vein_types.blake3_u64_pair(0x30u8, 2, 1)
@@ -407,10 +491,10 @@ test "MFA vesting vault requires both factors and supports guardian recovery wit
     }
     assert too_early
 
-    // Finalize at round 60 -> investor recovers access and claims with new 2-factor proof
+    // Finalize at round 60 -> investor recovers access and claims with new 2-factor proof + device/geo hashes
     vault.finalize_recovery(60)?
     let new_f2_fp = derive_mfa_fingerprint(new_f2_secret, vault.mfa_nonce)
-    let unlocked = vault.claim_unlock(new_f1_preimage, new_f2_fp, 60)?
+    let unlocked = vault.claim_unlock(new_f1_preimage, new_f2_fp, dev_id, geo_ip, 1, 60)?
     assert unlocked == 100_000
 }
 
@@ -418,7 +502,9 @@ test "live primary key can veto hostile recovery during challenge window" {
     let f1_preimage = vein_types.blake3_u64_pair(0x30u8, 5, 1)
     let f1_anchor = vein_types.blake3_hash_chain_step(f1_preimage)
     let f2_secret = vein_types.blake3_u64_pair(0x61u8, 55, 555)
-    let vault = MfaVestingVault.new(50_000, 10, f1_anchor, f2_secret, [1, 2, 3], 2, 50)?
+    let dev_id = derive_device_id_hash(vein_types.blake3_u64_pair(0x71u8, 1, 2), 1, 1)
+    let geo_ip = derive_geo_ip_hash(vein_types.blake3_u64_pair(0x72u8, 1, 2), 1, 1)
+    let vault = MfaVestingVault.new(50_000, 10, f1_anchor, f2_secret, dev_id, geo_ip, [1, 2, 3], 2, 50)?
 
     let attacker_anchor = vein_types.blake3_u64_pair(0x30u8, 99, 1)
     vault.approve_recovery(1, attacker_anchor, attacker_anchor, 10)?

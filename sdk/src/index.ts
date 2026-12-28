@@ -259,6 +259,44 @@ export async function createQuickSession(
   };
 }
 
+export interface PrivateDeviceAttestation {
+  readonly deviceIdHashHex: string;
+  readonly geoIpHashHex: string;
+  readonly deviceCounter: number;
+}
+
+async function sha256Hex(domain: string, parts: string[]): Promise<string> {
+  const payload = new TextEncoder().encode(`${domain}:${parts.join("|")}`);
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", payload as BufferSource);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Derive opaque device-ID (serial + enclave) and geo/IP commitments client-side.
+ * Raw serial numbers, IP addresses, and geolocation are never sent to public endpoints.
+ */
+export async function buildPrivateDeviceAttestation(params: {
+  hardwareSerial: string;
+  enclaveId: string;
+  ipAddress: string;
+  geoRegionCode: string;
+  saltHex: string;
+  deviceCounter: number;
+}): Promise<PrivateDeviceAttestation> {
+  if (params.deviceCounter <= 0) {
+    throw new Error("Monotonic deviceCounter must be > 0");
+  }
+  const [deviceIdHashHex, geoIpHashHex] = await Promise.all([
+    sha256Hex("vein-dev-v1", [params.hardwareSerial, params.enclaveId, params.saltHex]),
+    sha256Hex("vein-geo-v1", [params.ipAddress, params.geoRegionCode, params.saltHex]),
+  ]);
+  return {
+    deviceIdHashHex,
+    geoIpHashHex,
+    deviceCounter: params.deviceCounter,
+  };
+}
+
 export function normalizeEvmAddress(addr: string): `0x${string}` {
   const clean = addr.toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(clean)) {
