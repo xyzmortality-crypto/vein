@@ -10,6 +10,7 @@ pub enum ExecError {
     SelfTransfer,
     ZeroAmount,
     BalanceOverflow,
+    OutOfGas,
 }
 
 /// Swappable storage-read effect:
@@ -25,6 +26,21 @@ pub service StateView {
 /// Swappable across epochs (e.g. HashChainPQ, PqStarkBatch, MlDsa44) without changing execution or DAG logic.
 pub service SigVerifier {
     fn verify_auth(tx_id: u64, auth: vein_types.AuthProof) -> bool
+}
+
+/// Deterministic gas/compute metering effect to prevent spam and bound block execution.
+pub service GasMeter {
+    fn charge(units: u64) fails { ExecError }
+}
+
+pub fn op_gas_cost(op: vein_types.TxOp) -> u64 {
+    match op {
+        .HotDelta { key: _, delta: _ } => 5_000
+        .Transfer { from: _, to: _, amount: _ } => 21_000
+        .EvmTransfer { from: _, to: _, amount: _ } => 21_000
+        .EvmBridgeDeposit { source_chain_id: _, evm_sender: _, recipient: _, amount: _, bridge_nonce: _ } => 35_000
+        .ExosomeSpend { nullifier: _, new_commitment: _, receptor_tag: _ } => 50_000
+    }
 }
 
 /// A conflict-free execution lane of transactions.
@@ -107,10 +123,11 @@ pub fn partition_lanes(txs: Vec<vein_types.Tx>) -> Vec<Lane> {
     move lanes
 }
 
-/// Execute a single conflict-free lane using `StateView` and `SigVerifier` effects.
-pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifier } fails { ExecError } {
+/// Execute a single conflict-free lane using `StateView`, `SigVerifier`, and `GasMeter` effects.
+pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifier, GasMeter } fails { ExecError } {
     let batch = StateDeltaBatch.new()
     for tx in lane.txs {
+        GasMeter.charge(op_gas_cost(tx.op))?
         if !SigVerifier.verify_auth(tx.id, tx.auth) {
             fail ExecError.InvalidAuthProof
         }
@@ -282,6 +299,22 @@ priv layer MockSigVerifier: SigVerifier {
     }
 }
 
+priv layer MockGasMeter: GasMeter {
+    fn charge(units: u64) fails { ExecError } {
+        if units > 1_000_000 {
+            fail ExecError.OutOfGas
+        }
+    }
+}
+
+priv layer StrictSmallGasMeter: GasMeter {
+    fn charge(units: u64) fails { ExecError } {
+        if units > 30_000 {
+            fail ExecError.OutOfGas
+        }
+    }
+}
+
 test "hot deltas pack into one lane and aggregate commutatively with PQ hash-chain auth" {
     let txs: Vec<vein_types.Tx> = []
     for i in 0..10u64 {
@@ -297,7 +330,7 @@ test "hot deltas pack into one lane and aggregate commutatively with PQ hash-cha
     let lanes = partition_lanes(txs)
     assert lanes.len() == 1
 
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let batches: Vec<StateDeltaBatch> = []
         for lane in lanes {
             batches.push(execute_lane(lane)?)
@@ -321,7 +354,7 @@ test "invalid PQ hash-chain preimage is rejected" {
         is_exosome: false,
     }
     let lanes = partition_lanes([move tx])
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
             false
@@ -355,7 +388,7 @@ test "duplicate exosome nullifier is rejected" {
     ]
     let lanes = partition_lanes(txs)
     assert lanes.len() == 1
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
             false
@@ -376,7 +409,7 @@ test "security: self-transfer inflation attack is rejected" {
         is_exosome: false,
     }
     let lanes = partition_lanes([move tx])
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
             false
@@ -408,12 +441,35 @@ test "security: bridge deposit replay attack is rejected" {
     ]
     let lanes = partition_lanes(txs)
     assert lanes.len() == 1
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
             false
         } catch {
             ExecError.DuplicateBridgeNonce => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "security: out of gas transaction is rejected" {
+    let nf = vein_types.blake3_u64_pair(1u8, 5, 55)
+    let cm = vein_types.blake3_u64_pair(2u8, 6, 66)
+    let tx = vein_types.Tx {
+        id: 1,
+        footprint: vein_types.EffectFootprint.empty(),
+        op: .ExosomeSpend { nullifier: nf, new_commitment: cm, receptor_tag: 1 },
+        auth: .PqStarkBatch { batch_id: 1 },
+        is_exosome: true,
+    }
+    let lanes = partition_lanes([move tx])
+    provide { MockStateView, MockSigVerifier, StrictSmallGasMeter } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.OutOfGas => true
             _ => false
         }
         assert rejected
@@ -431,7 +487,7 @@ test "security: balance overflow attack is rejected" {
         is_exosome: false,
     }
     let lanes = partition_lanes([move tx])
-    provide { MockStateView, MockSigVerifier } {
+    provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
             let _ = execute_lane(lanes[0])?
             false

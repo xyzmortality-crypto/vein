@@ -24,6 +24,14 @@ priv layer PqSigVerifier: vein_exec.SigVerifier {
     }
 }
 
+priv layer DevnetGasMeter: vein_exec.GasMeter {
+    fn charge(units: u64) fails { vein_exec.ExecError } {
+        if units > 1_000_000 {
+            fail vein_exec.ExecError.OutOfGas
+        }
+    }
+}
+
 priv fn round_refs(dag: vein_dag.DagState, r: u64) -> Vec<vein_dag.VertexRef> {
     let refs: Vec<vein_dag.VertexRef> = []
     for v in dag.vertices {
@@ -118,7 +126,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
     let commitments: Vec<vein_types.Hash32> = []
     let executed_txs: u64 = 0
 
-    provide { GenesisStateView, PqSigVerifier } {
+    provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
         let batches: Vec<vein_exec.StateDeltaBatch> = []
         for lane in lanes {
             batches.push(vein_exec.execute_lane(lane)?)
@@ -156,19 +164,64 @@ priv fn status_json(validator_id: u64, r: SimReport) -> str {
     "{\"chain_id\":${r.chain_id},\"validator_id\":$validator_id,\"genesis_hash\":\"${r.genesis_hash}\",\"state_root\":\"${r.state_root}\",\"committed_round\":${r.committed_round},\"committed_txs\":${r.committed_txs},\"lanes\":${r.lane_count},\"executed_txs\":${r.executed_txs},\"hot_999\":${r.hot_balance},\"evm_bridged_777\":${r.evm_bridged_balance},\"exosomes\":${r.exosome_commitments}}"
 }
 
-priv fn http_response_for(req_text: str, ok_body: str) -> str {
+priv fn http_ok_json(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
+    if req_text.contains("\"eth_chainId\"") {
+        return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x12f85\"}")
+    }
+    if req_text.contains("\"eth_blockNumber\"") {
+        return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"0x${r.committed_round}\"}")
+    }
+    if req_text.contains("\"vein_status\"") {
+        return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${status_json(validator_id, r)}}")
+    }
+    if req_text.contains("\"vein_submitTransfer\"") {
+        let tx = vein_types.Tx {
+            id: r.executed_txs + 1,
+            footprint: vein_types.EffectFootprint { reads: [1], writes: [1, 200], deltas: [] },
+            op: .Transfer { from: 1, to: 200, amount: 10 },
+            auth: .HashChainPQ { key_id: 0, preimage: vein_types.blake3_u64_pair(0x30u8, 0, 1) },
+            is_exosome: false,
+        }
+        let lanes = vein_exec.partition_lanes([move tx])
+        let ok = try {
+            provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
+                let _ = vein_exec.execute_lane(lanes[0])?
+            }
+            true
+        } catch {
+            _ => false
+        }
+        if ok {
+            r.executed_txs += 1
+            r.committed_txs += 1
+            r.committed_round += 1
+            return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"accepted\":true,\"committed_round\":${r.committed_round},\"executed_txs\":${r.executed_txs}}}")
+        }
+        return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"execution_failed\"}}")
+    }
+    http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"method_not_found\"}}")
+}
+
+priv fn http_response_for(req_text: str, validator_id: u64, mut r: SimReport) -> str {
+    if req_text.starts_with("POST /rpc ") {
+        return handle_rpc(req_text, validator_id, mut r)
+    }
     if !req_text.starts_with("GET ") {
         let body = "{\"error\":\"method_not_allowed\"}"
         return "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
     }
     if req_text.starts_with("GET /status ") || req_text.starts_with("GET /health ") || req_text.starts_with("GET /provenance ") {
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${ok_body.len()}\r\nConnection: close\r\n\r\n$ok_body"
+        return http_ok_json(status_json(validator_id, r))
     }
     let body = "{\"error\":\"not_found\"}"
     "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
 }
 
-priv fn serve_http(validator_id: u64, port: u16, r: SimReport) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+priv fn serve_http(validator_id: u64, port: u16, mut r: SimReport) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
     let listener: std.os.Fd = std.sys.Net.listen(
         std.sys.SocketAddr.unspecified(port),
         std.sys.ListenOptions { backlog: 64 },
@@ -177,14 +230,12 @@ priv fn serve_http(validator_id: u64, port: u16, r: SimReport) needs { std.sys.S
 
     std.sys.Stdio.write_out("vein-node validator=$validator_id listening=0.0.0.0:$port genesis=${r.genesis_hash} state_root=${r.state_root}\n")?
 
-    let body = status_json(validator_id, r)
-
     loop (_i: u64 = 0) {
         let client: std.os.Fd = std.sys.Net.accept(listener)?
         let rx = std.bytes.Bytes.with_capacity(4096)
         let _ = std.sys.Net.recv(client, mut rx) ?? 0
         let req_text = rx.to_str() ?? ""
-        let resp = http_response_for(req_text, body)
+        let resp = http_response_for(req_text, validator_id, mut r)
         let resp_bytes = std.bytes.of_str(resp)
         let _ = std.sys.Net.send(client, resp_bytes.view_of()) ?? ()
         std.sys.Net.close_quiet(move client)
@@ -198,7 +249,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Net } fails { std.sys.
     if args.len() >= 1 && args[0] == "--serve" {
         let vid = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 0 } else { 0 }
         let port_u64 = if args.len() >= 3 { std.num.parse_u64(args[2]) ?? 8080 } else { 8080 }
-        serve_http(vid, port_u64.to_u16(), r)?
+        serve_http(vid, port_u64.to_u16(), mut r)?
     } else {
         let msg = "vein-node sim: chain=${r.chain_id} genesis=${r.genesis_hash} state_root=${r.state_root} committed_round=${r.committed_round} committed_txs=${r.committed_txs} lanes=${r.lane_count} executed=${r.executed_txs} hot_999=${r.hot_balance} evm_bridged_777=${r.evm_bridged_balance} exosomes=${r.exosome_commitments}\n"
         std.sys.Stdio.write_out(msg)?
@@ -221,10 +272,21 @@ test "end-to-end 4-validator DAG + parallel lanes + PQ auth + exosomes + EVM bri
 }
 
 test "security: HTTP endpoint rejects non-GET methods and unknown paths" {
-    let r_ok = http_response_for("GET /status HTTP/1.1\r\n", "{}")
+    let r = run_sim()?
+    let r_ok = http_response_for("GET /status HTTP/1.1\r\n", 0, mut r)
     assert r_ok.starts_with("HTTP/1.1 200 OK")
-    let r_405 = http_response_for("POST /status HTTP/1.1\r\n", "{}")
+    let r_405 = http_response_for("POST /status HTTP/1.1\r\n", 0, mut r)
     assert r_405.starts_with("HTTP/1.1 405 Method Not Allowed")
-    let r_404 = http_response_for("GET /admin HTTP/1.1\r\n", "{}")
+    let r_404 = http_response_for("GET /admin HTTP/1.1\r\n", 0, mut r)
     assert r_404.starts_with("HTTP/1.1 404 Not Found")
+}
+
+test "rpc: eth_chainId and live vein_submitTransfer advance executed count" {
+    let r = run_sim()?
+    let before = r.executed_txs
+    let cid = http_response_for("POST /rpc HTTP/1.1\r\n\r\n{\"method\":\"eth_chainId\"}", 0, mut r)
+    assert cid.contains("0x12f85")
+    let sub = http_response_for("POST /rpc HTTP/1.1\r\n\r\n{\"method\":\"vein_submitTransfer\"}", 0, mut r)
+    assert sub.contains("\"accepted\":true")
+    assert r.executed_txs == before + 1
 }

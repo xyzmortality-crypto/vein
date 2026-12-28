@@ -7,10 +7,11 @@
 
 ---
 
-## Phase 1: Multi-Node Networked Devnet (Next)
+## Phase 1: Multi-Node Networked Devnet (In Progress)
+- [x] **Gas Metering Effect (`GasMeter`):** Deterministic gas accounting per `TxOp` (`HotDelta`, `Transfer`, `EvmBridgeDeposit`, `ExosomeSpend`) with `ExecError.OutOfGas`.
+- [x] **Live Transaction Submission RPC:** `POST /rpc` supporting `eth_chainId`, `eth_blockNumber`, `vein_status`, and `vein_submitTransfer` wired into `@vein-chain/sdk`.
 - [ ] **P2P DAG Gossip:** Connect the 4 `vein-node` containers over `pkg/quic` / TCP so validators exchange live `DagVertex` messages across the network rather than in-process simulation.
 - [ ] **Persistent Storage Handler:** Implement a `pkg/kv` + WAL-backed `StateView` layer so validator state and nullifier sets survive restarts.
-- [ ] **Live Transaction Submission RPC:** Add `POST /tx` and `eth_chainId` / `eth_blockNumber` / `eth_getBalance` JSON-RPC endpoints to `vein_node` and wire them into `@vein-chain/sdk`.
 - [ ] **Client-Side `wasm32` Wallet:** Compile `vein_exosome` and `HashChainPQ` key-stepping to `wasm32-unknown-unknown` with a minimal browser demo.
 
 ---

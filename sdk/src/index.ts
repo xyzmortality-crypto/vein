@@ -53,6 +53,34 @@ export class VeinClient {
     }
     return status;
   }
+
+  async rpcCall<T>(method: string, params: unknown[] = []): Promise<T> {
+    const res = await fetch(`${this.rpcUrl}/rpc`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    if (!res.ok) {
+      throw new Error(`vein-node RPC error: ${res.status} ${res.statusText}`);
+    }
+    const payload = (await res.json()) as { result?: T; error?: { code: number; message: string } };
+    if (payload.error) {
+      throw new Error(`JSON-RPC ${payload.error.code}: ${payload.error.message}`);
+    }
+    return payload.result as T;
+  }
+
+  async ethChainId(): Promise<string> {
+    return this.rpcCall<string>("eth_chainId");
+  }
+
+  async ethBlockNumber(): Promise<string> {
+    return this.rpcCall<string>("eth_blockNumber");
+  }
+
+  async submitTransfer(): Promise<{ accepted: boolean; committed_round: number; executed_txs: number }> {
+    return this.rpcCall("vein_submitTransfer");
+  }
 }
 
 export function normalizeEvmAddress(addr: string): `0x${string}` {
