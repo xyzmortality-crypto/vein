@@ -297,6 +297,129 @@ export async function buildPrivateDeviceAttestation(params: {
   };
 }
 
+export type SecuritySeverity = "SAFE" | "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export interface RiskAssessment {
+  readonly score: number; // 0 (safest) .. 100 (critical risk)
+  readonly severity: SecuritySeverity;
+  readonly allowExecution: boolean;
+  readonly findings: readonly string[];
+}
+
+export interface NodeAuditReport {
+  readonly healthy: boolean;
+  readonly consensusConsistent: boolean;
+  readonly committedRound: number;
+  readonly stateRoot: string;
+  readonly alerts: readonly string[];
+}
+
+/**
+ * CertiK Skynet-style security & risk intelligence client built into `@vein-chain/sdk`.
+ * Performs pre-transaction threat scoring, drainer/blocklist checks, and multi-validator
+ * state-root divergence monitoring.
+ */
+export class VeinSecurityClient {
+  constructor(
+    private readonly blockedTargets: ReadonlySet<number> = new Set<number>(),
+    private readonly allowedOrigins: readonly string[] = [],
+  ) {}
+
+  /**
+   * Pre-execution risk scoring (0-100) combining origin checks, blocklist intel,
+   * balance-drain heuristics, and privilege-escalation detection.
+   */
+  scoreTransactionRisk(input: TxGuardInput): RiskAssessment {
+    const findings: string[] = [];
+    let score = 0;
+
+    try {
+      assertSafeOrigin(
+        input.origin,
+        this.allowedOrigins.length > 0 ? this.allowedOrigins : undefined,
+      );
+    } catch (err) {
+      findings.push(err instanceof Error ? err.message : "Untrusted origin");
+      score += 60;
+    }
+
+    if (this.blockedTargets.has(input.target)) {
+      findings.push(`Target #${input.target} is on the known drainer/exploit blocklist`);
+      score += 90;
+    }
+
+    if (
+      input.action === "RECOVERY_APPROVE" ||
+      input.action === "GUARDIAN_CHANGE" ||
+      input.action === "UNBOUNDED_SESSION"
+    ) {
+      findings.push(`High-risk privilege/takeover action: ${input.action}`);
+      score += 85;
+    }
+
+    if (input.userBalance > 0n) {
+      if (input.amount * 10n >= input.userBalance * 9n) {
+        findings.push("Attempts to move >=90% of total balance (drainer pattern)");
+        score += 75;
+      } else if (input.amount * 2n >= input.userBalance) {
+        findings.push("High-value transfer (>=50% of balance) — step-up verification advised");
+        score += 30;
+      }
+    }
+
+    const boundedScore = Math.min(100, score);
+    let severity: SecuritySeverity = "SAFE";
+    if (boundedScore >= 80) severity = "CRITICAL";
+    else if (boundedScore >= 60) severity = "HIGH";
+    else if (boundedScore >= 30) severity = "MEDIUM";
+    else if (boundedScore > 0) severity = "LOW";
+
+    return {
+      score: boundedScore,
+      severity,
+      allowExecution: boundedScore < 60,
+      findings,
+    };
+  }
+
+  /**
+   * Cross-check multiple validator RPC endpoints to detect consensus splits,
+   * state-root divergence, or genesis provenance mismatches in real time.
+   */
+  async auditValidatorQuorum(
+    rpcUrls: readonly string[],
+    expectedGenesisHash: string = DEVNET_GENESIS_HASH,
+  ): Promise<NodeAuditReport> {
+    if (rpcUrls.length === 0) {
+      throw new Error("auditValidatorQuorum requires at least one RPC URL");
+    }
+    const alerts: string[] = [];
+    const statuses = await Promise.all(
+      rpcUrls.map((url) => new VeinClient(url, expectedGenesisHash).getVerifiedStatus()),
+    );
+
+    const ref = statuses[0];
+    let consensusConsistent = true;
+    for (let i = 1; i < statuses.length; i++) {
+      const s = statuses[i];
+      if (s.committed_round === ref.committed_round && s.state_root !== ref.state_root) {
+        consensusConsistent = false;
+        alerts.push(
+          `CRITICAL: state_root divergence at round ${ref.committed_round} (${ref.state_root} != ${s.state_root})`,
+        );
+      }
+    }
+
+    return {
+      healthy: consensusConsistent && alerts.length === 0,
+      consensusConsistent,
+      committedRound: ref.committed_round,
+      stateRoot: ref.state_root,
+      alerts,
+    };
+  }
+}
+
 export function normalizeEvmAddress(addr: string): `0x${string}` {
   const clean = addr.toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(clean)) {

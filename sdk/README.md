@@ -34,7 +34,8 @@ await client.requestFaucet();
 const tx = await client.submitTransfer();
 ```
 
-## By-Design Browser Protections
+## By-Design Browser Protections & Security Intelligence (`VeinSecurityClient`)
+- **`VeinSecurityClient`:** CertiK Skynet-style pre-transaction risk scoring (`scoreTransactionRisk` 0–100 with `CRITICAL`/`HIGH`/`MEDIUM`/`LOW`/`SAFE` verdicts) and live multi-validator consensus/state-root divergence monitoring (`auditValidatorQuorum`).
 - **`assertSafeOrigin`:** Blocks non-HTTPS origins (except `localhost`), punycode phishing domains (`xn--`), and untrusted origins.
 - **`guardTransactionIntent`:** Blocks `90%+` full-balance drainers, blocks account-takeover ops (`RECOVERY_APPROVE`, `GUARDIAN_CHANGE`, `UNBOUNDED_SESSION`) in standard app flows, and generates a clear-signing summary before any key material is touched.
 - **`createQuickSession`:** Requires an explicit `origin` and non-empty `allowedTargets` list, enforcing `maxSpend` client-side before releasing each hash-chain preimage.
