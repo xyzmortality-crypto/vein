@@ -33,7 +33,19 @@
 
 ---
 
-## 3. Pre-Mainnet Hardening Checklist
+## 3. Social Engineering & Autonomous Agentic Attack Guardrails
+
+| Threat | Mechanism | Vein Control | Status |
+| :--- | :--- | :--- | :--- |
+| **Blind Signing / UI Spoofing** *(Bybit / Safe{Wallet} class)* | Compromised frontend swaps destination/amount while displaying benign UI | `compute_clear_intent` / `verify_clear_intent` binds `(action_code, target, amount, nonce)` into a hardware-signed BLAKE3 intent digest; `ThresholdVault` M-of-N + timelocks | **Implemented & Tested** |
+| **Prompt-Injected / Compromised AI Agent** | Malicious memo/webpage tricks an agent into draining funds or sending to an attacker | `SessionCap` enforces `allowed_targets` (target allowlist), `max_per_round` (velocity limit), `max_spend`, and `expires_round` | **Implemented & Tested** |
+| **Guardian / Support Social Engineering** | Attacker tricks or bribes a recovery guardian to rotate investor keys | `MfaVestingVault` requires M-of-N guardians + `recovery_delay_rounds` challenge window; live primary key can immediately `cancel_recovery()` | **Implemented & Tested** |
+| **Validator Reward Redirect** | Attacker attempts to claim another validator's rewards | `StakingPool.claim_rewards` requires `reward_key_anchor`, `claim_nonce`, and pays strictly to pre-registered `reward_destination` | **Implemented & Tested** |
+| **Mass Extraction / Automated Drain** | High-speed exploit drains bridge or treasury before human response | `CircuitBreaker` caps per-epoch outflow (`max_epoch_extraction`) and auto-freezes outflows; `StateCheckpoint` supports governance rollback | **Implemented & Tested** |
+
+---
+
+## 4. Pre-Mainnet Hardening Checklist
 
 Before inviting external stake or real value:
 1. Replace pre-alpha `std.hash.blake3` and stubbed `PqStarkBatch` checks with **audited C/Rust FFI** (`BLAKE3`, `PQClean` ML-DSA-44 / Falcon-512, and a real hash-based STARK verifier).
