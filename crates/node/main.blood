@@ -181,6 +181,37 @@ priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
     if req_text.contains("\"vein_status\"") {
         return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":${status_json(validator_id, r)}}")
     }
+    if req_text.contains("\"vein_faucet\"") {
+        let tx = vein_types.Tx {
+            id: r.executed_txs + 1,
+            footprint: vein_types.EffectFootprint { reads: [], writes: [200], deltas: [] },
+            op: .EvmBridgeDeposit {
+                source_chain_id: r.chain_id,
+                evm_sender: vein_evm.evm_addr_from_u64(0),
+                recipient: 200,
+                amount: 1_000,
+                bridge_nonce: r.executed_txs + 10_000,
+            },
+            auth: .SystemGenesis,
+            is_exosome: false,
+        }
+        let lanes = vein_exec.partition_lanes([move tx])
+        let ok = try {
+            provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
+                let _ = vein_exec.execute_lane(lanes[0])?
+            }
+            true
+        } catch {
+            _ => false
+        }
+        if ok {
+            r.executed_txs += 1
+            r.committed_txs += 1
+            r.committed_round += 1
+            return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"funded\":true,\"amount\":1000,\"committed_round\":${r.committed_round}}}")
+        }
+        return http_ok_json("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"faucet_failed\"}}")
+    }
     if req_text.contains("\"vein_submitTransfer\"") {
         let tx = vein_types.Tx {
             id: r.executed_txs + 1,
@@ -292,7 +323,9 @@ test "rpc: eth_chainId and live vein_submitTransfer advance executed count" {
     let before = r.executed_txs
     let cid = http_response_for("POST /rpc HTTP/1.1\r\n\r\n{\"method\":\"eth_chainId\"}", 0, mut r)
     assert cid.contains("0x12f85")
+    let faucet = http_response_for("POST /rpc HTTP/1.1\r\n\r\n{\"method\":\"vein_faucet\"}", 0, mut r)
+    assert faucet.contains("\"funded\":true")
     let sub = http_response_for("POST /rpc HTTP/1.1\r\n\r\n{\"method\":\"vein_submitTransfer\"}", 0, mut r)
     assert sub.contains("\"accepted\":true")
-    assert r.executed_txs == before + 1
+    assert r.executed_txs == before + 2
 }
