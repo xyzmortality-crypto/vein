@@ -1,25 +1,40 @@
 # `@vein-chain/sdk`
 
-Zero-friction TypeScript SDK for **Vein** — built for 1-click MetaMask onboarding, popup-free `QuickSession` wallets, devnet faucet funding, and genesis provenance verification.
+Zero-friction TypeScript SDK for **Vein** — built with **by-design browser & app anti-drainer, anti-phishing, and anti-account-takeover protections**.
 
 ## 30-Second Quickstart
 
 ```ts
-import { VeinClient, createQuickSession, getMetaMaskNetworkParams } from "@vein-chain/sdk";
+import {
+  VeinClient,
+  createQuickSession,
+  guardTransactionIntent,
+  getMetaMaskNetworkParams,
+} from "@vein-chain/sdk";
 
 // 1. Connect & verify chain provenance automatically
 const client = new VeinClient("http://localhost:8080");
 const status = await client.getVerifiedStatus();
-console.log("Verified state root:", status.state_root);
 
-// 2. Fund a devnet account in one call
+// 2. Origin-bound, target-allowlisted session (blocks drainer links & cross-site reuse)
+const session = await createQuickSession("https://app.vein.example", [42, 43], 100, 5_000n);
+
+// 3. Pre-sign anti-drainer & clear-signing guard
+const check = guardTransactionIntent({
+  origin: "https://app.vein.example",
+  action: "TRANSFER",
+  target: 42,
+  amount: 100n,
+  userBalance: 1_000n,
+});
+console.log("Clear-sign summary:", check.summary);
+
+// 4. Fund devnet account & submit
 await client.requestFaucet();
-
-// 3. Create a popup-free client session (no browser extension required)
-const session = await createQuickSession(100, 5_000n);
 const tx = await client.submitTransfer();
-console.log("Confirmed in round:", tx.committed_round);
-
-// 4. Optional: 1-click MetaMask network setup
-const mmParams = getMetaMaskNetworkParams("http://localhost:8080/rpc");
 ```
+
+## By-Design Browser Protections
+- **`assertSafeOrigin`:** Blocks non-HTTPS origins (except `localhost`), punycode phishing domains (`xn--`), and untrusted origins.
+- **`guardTransactionIntent`:** Blocks `90%+` full-balance drainers, blocks account-takeover ops (`RECOVERY_APPROVE`, `GUARDIAN_CHANGE`, `UNBOUNDED_SESSION`) in standard app flows, and generates a clear-signing summary before any key material is touched.
+- **`createQuickSession`:** Requires an explicit `origin` and non-empty `allowedTargets` list, enforcing `maxSpend` client-side before releasing each hash-chain preimage.

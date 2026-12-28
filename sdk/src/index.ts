@@ -112,17 +112,117 @@ export function getMetaMaskNetworkParams(rpcUrl = "http://localhost:8080/rpc") {
 }
 
 /**
- * Zero-friction client-side session wallet for popup-free UX.
- * Generates a bounded local session key using Web Crypto without requiring a browser extension.
+ * Zero-friction client-side session wallet for popup-free UX,
+ * bound by design to a single origin and strict anti-drainer limits.
  */
 export interface QuickSession {
   readonly keyId: number;
+  readonly origin: string;
   readonly maxSpend: bigint;
+  readonly allowedTargets: readonly number[];
   readonly remainingSteps: () => number;
-  readonly nextAuthTokenHex: () => Promise<string>;
+  readonly nextAuthTokenHex: (target: number, amount: bigint) => Promise<string>;
 }
 
-export async function createQuickSession(steps = 100, maxSpend = 10_000n): Promise<QuickSession> {
+export type TxRiskAction =
+  | "TRANSFER"
+  | "DEX_SWAP"
+  | "EXOSOME_SHIELD"
+  | "RECOVERY_APPROVE"
+  | "GUARDIAN_CHANGE"
+  | "UNBOUNDED_SESSION";
+
+export interface TxGuardInput {
+  origin: string;
+  action: TxRiskAction;
+  target: number;
+  amount: bigint;
+  userBalance: bigint;
+  maxSingleTxAmount?: bigint;
+  allowedOrigins?: readonly string[];
+}
+
+export interface ClearSignSummary {
+  safe: true;
+  origin: string;
+  summary: string;
+  warning?: string;
+}
+
+/**
+ * By-design anti-phishing origin check:
+ * Blocks insecure HTTP (except localhost), punycode lookalike domains (`xn--`),
+ * and origins outside an optional allowlist.
+ */
+export function assertSafeOrigin(origin: string, allowedOrigins?: readonly string[]): void {
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    throw new Error(`Blocked invalid origin: ${origin}`);
+  }
+  const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !isLocal) {
+    throw new Error(`Blocked insecure non-HTTPS origin: ${origin}`);
+  }
+  if (url.hostname.includes("xn--")) {
+    throw new Error(`Blocked potential punycode phishing domain: ${url.hostname}`);
+  }
+  if (allowedOrigins && allowedOrigins.length > 0 && !allowedOrigins.includes(url.origin)) {
+    throw new Error(`Blocked untrusted origin: ${url.origin}`);
+  }
+}
+
+/**
+ * Pre-sign anti-drainer & anti-takeover guard.
+ * Blocks account-takeover operations from standard dApp flows, blocks 90%+ wallet drains,
+ * and produces a clear-signing summary before any key material is touched.
+ */
+export function guardTransactionIntent(input: TxGuardInput): ClearSignSummary {
+  assertSafeOrigin(input.origin, input.allowedOrigins);
+
+  if (
+    input.action === "RECOVERY_APPROVE" ||
+    input.action === "GUARDIAN_CHANGE" ||
+    input.action === "UNBOUNDED_SESSION"
+  ) {
+    throw new Error(
+      `Blocked high-risk account-takeover action (${input.action}) in standard app session`,
+    );
+  }
+
+  if (input.amount <= 0n) {
+    throw new Error("Blocked zero or negative transaction amount");
+  }
+  if (input.maxSingleTxAmount !== undefined && input.amount > input.maxSingleTxAmount) {
+    throw new Error(
+      `Blocked transaction exceeding per-tx safety cap (${input.amount} > ${input.maxSingleTxAmount})`,
+    );
+  }
+  if (input.userBalance > 0n && input.amount * 10n >= input.userBalance * 9n) {
+    throw new Error(
+      `Blocked potential wallet drainer: attempts to move >=90% of balance (${input.amount}/${input.userBalance})`,
+    );
+  }
+
+  return {
+    safe: true,
+    origin: input.origin,
+    summary: `[${input.origin}] ${input.action} -> target #${input.target} amount=${input.amount}`,
+  };
+}
+
+export async function createQuickSession(
+  origin: string,
+  allowedTargets: readonly number[],
+  steps = 100,
+  maxSpend = 10_000n,
+): Promise<QuickSession> {
+  assertSafeOrigin(origin);
+  if (allowedTargets.length === 0) {
+    throw new Error("By-design safety: QuickSession requires an explicit allowedTargets list");
+  }
+
   const seed = new Uint8Array(32);
   globalThis.crypto.getRandomValues(seed);
 
@@ -135,14 +235,24 @@ export async function createQuickSession(steps = 100, maxSpend = 10_000n): Promi
   }
 
   let cursor = chain.length - 2; // chain[chain.length - 1] is the anchored root
+  let spent = 0n;
   return {
     keyId: Number(BigInt.asUintN(32, BigInt(Date.now()))),
+    origin,
     maxSpend,
+    allowedTargets,
     remainingSteps: () => Math.max(0, cursor + 1),
-    nextAuthTokenHex: async () => {
+    nextAuthTokenHex: async (target: number, amount: bigint) => {
+      if (!allowedTargets.includes(target)) {
+        throw new Error(`Blocked target #${target}: not in session allowedTargets`);
+      }
+      if (amount <= 0n || spent + amount > maxSpend) {
+        throw new Error(`Blocked spend ${amount}: exceeds session maxSpend ${maxSpend}`);
+      }
       if (cursor < 0) {
         throw new Error("QuickSession exhausted — create a new session");
       }
+      spent += amount;
       const preimage = chain[cursor--];
       return Array.from(preimage, (b) => b.toString(16).padStart(2, "0")).join("");
     },

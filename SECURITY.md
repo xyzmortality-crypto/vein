@@ -42,6 +42,7 @@
 | **Guardian / Support Social Engineering** | Attacker tricks or bribes a recovery guardian to rotate investor keys | `MfaVestingVault` requires M-of-N guardians + `recovery_delay_rounds` challenge window; live primary key can immediately `cancel_recovery()` | **Implemented & Tested** |
 | **Validator Reward Redirect** | Attacker attempts to claim another validator's rewards | `StakingPool.claim_rewards` requires `reward_key_anchor`, `claim_nonce`, and pays strictly to pre-registered `reward_destination` | **Implemented & Tested** |
 | **Mass Extraction / Automated Drain** | High-speed exploit drains bridge or treasury before human response | `CircuitBreaker` caps per-epoch outflow (`max_epoch_extraction`) and auto-freezes outflows; `StateCheckpoint` supports governance rollback | **Implemented & Tested** |
+| **Browser Drainer Links & Phishing** | Malicious dApp tricks user into 100% wallet drain, punycode phishing, or takeover ops | `@vein-chain/sdk` enforces `assertSafeOrigin` (blocks `xn--` / HTTP), `guardTransactionIntent` (blocks >=90% drains & takeover ops), and origin-bound `QuickSession` allowlists | **Implemented (SDK)** |
 
 ---
 
