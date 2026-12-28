@@ -7,6 +7,11 @@ services:
     command: ["--serve", "0", "8080"]
     ports:
       - "8080:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   validator-1:
     image: vein-node:devnet
@@ -15,6 +20,11 @@ services:
     command: ["--serve", "1", "8080"]
     ports:
       - "8081:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   validator-2:
     image: vein-node:devnet
@@ -23,6 +33,11 @@ services:
     command: ["--serve", "2", "8080"]
     ports:
       - "8082:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   validator-3:
     image: vein-node:devnet
@@ -31,3 +46,8 @@ services:
     command: ["--serve", "3", "8080"]
     ports:
       - "8083:8080"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true

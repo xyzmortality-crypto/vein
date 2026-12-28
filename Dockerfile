@@ -28,8 +28,12 @@ RUN blood check && blood test && blood build crates/node -o /usr/local/bin/vein-
 
 FROM ubuntu:24.04 AS runtime
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --uid 10001 vein
+
 COPY --from=builder /usr/local/bin/vein-node /usr/local/bin/vein-node
 
+USER vein
 EXPOSE 8080 9000
 ENTRYPOINT ["/usr/local/bin/vein-node"]
