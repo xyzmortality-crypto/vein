@@ -168,6 +168,86 @@ pub fn partition_lanes(move txs: Vec<vein_types.Tx>) -> Vec<Lane> {
     move lanes
 }
 
+/// Partition transactions into up to `shard_count` cache-friendly parallel lanes
+/// based on primary account ID so multi-core `PoolTasks` can fan out execution
+/// across all available CPU cores.
+pub fn partition_sharded_lanes(move txs: Vec<vein_types.Tx>, shard_count: u64) -> Vec<Lane> {
+    let shards = if shard_count == 0 { 1 } else { shard_count }
+    let bucket_txs: Vec<Vec<vein_types.Tx>> = []
+    for _ in 0..shards {
+        bucket_txs.push([])
+    }
+    let hot_txs: Vec<vein_types.Tx> = []
+    let exosome_txs: Vec<vein_types.Tx> = []
+
+    while !txs.is_empty() {
+        let tx = txs.pop() ?? break
+        if tx.is_exosome {
+            exosome_txs.push(move tx)
+            continue
+        }
+        if !tx.footprint.deltas.is_empty() && tx.footprint.writes.is_empty() {
+            hot_txs.push(move tx)
+            continue
+        }
+        let key: u64 = if !tx.footprint.writes.is_empty() {
+            tx.footprint.writes[0]
+        } else if !tx.footprint.reads.is_empty() {
+            tx.footprint.reads[0]
+        } else {
+            tx.id
+        }
+        let b = key % shards
+        bucket_txs[b].push(move tx)
+    }
+
+    let lanes: Vec<Lane> = []
+    for _ in 0..shards {
+        let b_txs = bucket_txs.pop() ?? []
+        if !b_txs.is_empty() {
+            let sub = partition_lanes(move b_txs)
+            while !sub.is_empty() {
+                let mut_l = sub.pop() ?? break
+                lanes.push(Lane { lane_id: lanes.len(), txs: move mut_l.txs })
+            }
+        }
+    }
+    if !hot_txs.is_empty() {
+        lanes.push(Lane { lane_id: lanes.len(), txs: move hot_txs })
+    }
+    if !exosome_txs.is_empty() {
+        lanes.push(Lane { lane_id: lanes.len(), txs: move exosome_txs })
+    }
+    move lanes
+}
+
+/// Execute all conflict-free lanes concurrently across the `std.tasks.Tasks` worker pool.
+pub fn execute_lanes_parallel(lanes: Vec<Lane>) -> Vec<StateDeltaBatch> needs { StateView, SigVerifier, GasMeter, std.tasks.Tasks } fails { ExecError } {
+    let batches: Vec<StateDeltaBatch> = []
+    let first_err: Option<ExecError> = .None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<StateDeltaBatch, ExecError>>()
+        for i in 0..lanes.len() {
+            let t = fork { execute_lane(lanes[i])? }
+            tasks.push_linear(move t)
+        }
+        tasks.drain_with { move t =>
+            match std.tasks.Task.join(move t) {
+                .Ok { value } => batches.push(move value)
+                .Err { error } => {
+                    if first_err.is_none() {
+                        first_err = .Some(error)
+                    }
+                }
+            }
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+    move batches
+}
+
 /// Execute a single conflict-free lane using `StateView`, `SigVerifier`, and `GasMeter` effects.
 pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifier, GasMeter } fails { ExecError } {
     let batch = StateDeltaBatch.new()
@@ -405,7 +485,7 @@ test "hot deltas pack into one lane and aggregate commutatively with PQ hash-cha
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let batches: Vec<StateDeltaBatch> = []
         for lane in lanes {
-            batches.push(execute_lane(lane)?)
+            batches.push(execute_lane(lane.clone())?)
         }
         let balances = Map.new<u64, u64>()
         let nullifiers = Set.new<vein_types.Hash32>()
@@ -428,7 +508,7 @@ test "invalid PQ hash-chain preimage is rejected" {
     let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.InvalidAuthProof => true
@@ -462,7 +542,7 @@ test "duplicate exosome nullifier is rejected" {
     assert lanes.len() == 1
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.DuplicateNullifier => true
@@ -483,7 +563,7 @@ test "security: self-transfer inflation attack is rejected" {
     let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.SelfTransfer => true
@@ -515,7 +595,7 @@ test "security: bridge deposit replay attack is rejected" {
     assert lanes.len() == 1
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.DuplicateBridgeNonce => true
@@ -538,7 +618,7 @@ test "security: out of gas transaction is rejected" {
     let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, StrictSmallGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.OutOfGas => true
@@ -566,7 +646,7 @@ test "stateless WitnessStateView executes parallel lane identically" {
     }
     let lanes = partition_lanes(move [move tx])
     provide { WitnessStateView, MockSigVerifier, MockGasMeter } {
-        let batch = execute_lane(lanes[0])?
+        let batch = execute_lane(lanes[0].clone())?
         assert batch.writes.len() == 2
         assert (batch.writes.get_cloned(50) ?? 0) == 2_100
         assert (batch.writes.get_cloned(51) ?? 0) == 500
@@ -586,7 +666,7 @@ test "security: balance overflow attack is rejected" {
     let lanes = partition_lanes(move [move tx])
     provide { MockStateView, MockSigVerifier, MockGasMeter } {
         let rejected = try {
-            let _ = execute_lane(lanes[0])?
+            let _ = execute_lane(lanes[0].clone())?
             false
         } catch {
             ExecError.BalanceOverflow => true

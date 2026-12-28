@@ -129,7 +129,7 @@ pub fn run_sim() -> SimReport fails { vein_dag.DagError, vein_exec.ExecError } {
     provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
         let batches: Vec<vein_exec.StateDeltaBatch> = []
         for lane in lanes {
-            batches.push(vein_exec.execute_lane(lane)?)
+            batches.push(vein_exec.execute_lane(lane.clone())?)
         }
         executed_txs = vein_exec.apply_batches(
             batches,
@@ -198,7 +198,7 @@ priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
         let lanes = vein_exec.partition_lanes(move [move tx])
         let ok = try {
             provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
-                let _ = vein_exec.execute_lane(lanes[0])?
+                let _ = vein_exec.execute_lane(lanes[0].clone())?
             }
             true
         } catch {
@@ -223,7 +223,7 @@ priv fn handle_rpc(req_text: str, validator_id: u64, mut r: SimReport) -> str {
         let lanes = vein_exec.partition_lanes(move [move tx])
         let ok = try {
             provide { GenesisStateView, PqSigVerifier, DevnetGasMeter } {
-                let _ = vein_exec.execute_lane(lanes[0])?
+                let _ = vein_exec.execute_lane(lanes[0].clone())?
             }
             true
         } catch {
@@ -300,9 +300,24 @@ priv layer BenchStateView: vein_exec.StateView {
     fn has_nullifier(_nf: vein_types.Hash32) -> bool { false }
 }
 
-priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, vein_exec.ExecError } {
-    let txs: Vec<vein_types.Tx> = []
+pub struct HardwareProfile {
+    pub cpu_cores: u64,
+    pub shard_count: u64,
+}
+
+pub fn detect_hardware() -> HardwareProfile needs { std.tasks.Tasks } {
+    let cores = std.tasks.Tasks.width()
+    let raw_shards = cores * 4
+    let shard_count = if raw_shards < 16 { 16 } else if raw_shards > 64 { 64 } else { raw_shards }
+    HardwareProfile {
+        cpu_cores: cores,
+        shard_count,
+    }
+}
+
+priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, vein_exec.ExecError } {
     let preimage = vein_types.blake3_u64_pair(0x30u8, 0, 1)
+    let txs: Vec<vein_types.Tx> = []
     for i in 0..tx_count {
         let mod10 = i % 10
         if mod10 < 6 {
@@ -337,18 +352,21 @@ priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock } fails { 
     }
 
     let t0 = std.sys.Clock.now()
-    let lanes = vein_exec.partition_lanes(move txs)
-    let lane_count = lanes.len()
     let balances = Map.new<u64, u64>()
     let nullifiers = Set.new<vein_types.Hash32>()
     let commitments: Vec<vein_types.Hash32> = []
     let executed: u64 = 0
+    let cores: u64 = 1
+    let shard_count: u64 = 16
+    let lane_count: u64 = 0
 
     provide { BenchStateView, BenchSigVerifier, DevnetGasMeter } {
-        let batches: Vec<vein_exec.StateDeltaBatch> = []
-        for lane in lanes {
-            batches.push(vein_exec.execute_lane(lane)?)
-        }
+        let hw = detect_hardware()
+        cores = hw.cpu_cores
+        shard_count = hw.shard_count
+        let lanes = vein_exec.partition_sharded_lanes(move txs, shard_count)
+        lane_count = lanes.len()
+        let batches = vein_exec.execute_lanes_parallel(lanes)?
         executed = vein_exec.apply_batches(batches, mut balances, mut nullifiers, mut commitments)?
     }
     let _root = vein_exec.compute_state_root(1, balances, nullifiers.len(), commitments)
@@ -357,14 +375,16 @@ priv fn run_bench(tx_count: u64) needs { std.sys.Stdio, std.sys.Clock } fails { 
     let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
     let elapsed_ms = elapsed_ns / 1_000_000
     let tps = (executed * 1_000_000_000) / elapsed_ns
-    std.sys.Stdio.write_out("vein-bench: txs=$executed lanes=$lane_count elapsed_ms=$elapsed_ms throughput_tps=$tps\n")?
+    std.sys.Stdio.write_out("vein-bench: cores=$cores shards=$shard_count txs=$executed lanes=$lane_count elapsed_ms=$elapsed_ms throughput_tps=$tps\n")?
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, vein_dag.DagError, vein_exec.ExecError } {
     let args = std.os.args()
     if args.len() >= 1 && args[0] == "--bench" {
         let n = if args.len() >= 2 { std.num.parse_u64(args[1]) ?? 10_000 } else { 10_000 }
-        run_bench(n)?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            run_bench(n)?
+        }
         return ()
     }
     let r = run_sim()?

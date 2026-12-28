@@ -31,7 +31,7 @@ High-value tasks organized across 8 workstreams to take Vein from devnet prototy
 - [x] 22. Deterministic `compute_state_root` over sorted account keys
 - [x] 23. `service GasMeter` deterministic compute metering & `OutOfGas` enforcement
 - [x] 24. Structured `ChainEvent` emission per executed tx
-- [ ] 25. Multi-core `std.tasks` parallel lane execution across CPU cores
+- [x] 25. Multi-core `std.tasks` parallel lane execution across CPU cores (`PoolTasks` + `partition_sharded_lanes`)
 - [ ] 26. `std.soa` + `std.simd` vectorized `HotDelta` batch aggregation
 - [ ] 27. Persistent `pkg/kv` + WAL-backed `StateView` layer
 - [ ] 28. Multi-dimensional dynamic base-fee + priority-tip fee market
