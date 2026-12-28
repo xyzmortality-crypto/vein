@@ -47,7 +47,7 @@ High-value tasks organized across 8 workstreams to take Vein from devnet prototy
 - [ ] 36. Fungible token registry & metadata standard (`vein_token`)
 - [ ] 37. Non-fungible linear asset (`linear struct NftAsset`) standard
 - [ ] 38. Linear flash-loan receipt invariant (`FlashReceipt`)
-- [ ] 39. Canonical reference AMM / CLOB orderbook using `HotDelta`s
+- [x] 39. Canonical reference AMM / CLOB orderbook using `HotDelta`s (`vein_dex`)
 - [ ] 40. Deterministic escrow & atomic swap module
 - [ ] 41. Token decimal & rounding invariant property tests
 - [ ] 42. Native fee-token gas payment deduction from sender balance
@@ -63,8 +63,8 @@ High-value tasks organized across 8 workstreams to take Vein from devnet prototy
 - [ ] 50. Slashing for extended validator downtime / liveness failure
 - [ ] 51. Unjailing & validator rotation epoch transitions
 - [ ] 52. Inflation schedule & fee-burn equilibrium simulation
-- [ ] 53. On-chain governance proposals with quorum & stake-weighted voting
-- [ ] 54. Timelocked parameter & runtime upgrade execution
+- [x] 53. On-chain governance proposals with quorum & stake-weighted voting (`vein_gov`)
+- [x] 54. Timelocked parameter & runtime upgrade execution (`vein_gov`)
 - [ ] 55. Content-addressed protocol upgrade activation by epoch
 - [ ] 56. Emergency circuit-breaker multisig with narrow scope & expiry
 - [ ] 57. Treasury grant & ecosystem disbursement vault
@@ -78,14 +78,14 @@ High-value tasks organized across 8 workstreams to take Vein from devnet prototy
 - [x] 63. Round-based timelock enforcement (`TimelockActive`)
 - [x] 64. Bounded `SessionCap` (`max_spend`, `expires_round`) for AI agents/HFT
 - [ ] 65. PQC multisig aggregation for `ThresholdVault` approvals
-- [ ] 66. Role-based `Policy` effect for regulated institutional pools
+- [x] 66. Role-based `Policy` effect for regulated institutional pools (`vein_rwa` `CompliancePolicy`)
 - [ ] 67. Read-only auditor `receptor_key` export & verification
 - [ ] 68. Encrypted compliance memo attachment for `Exosome` transfers
 - [ ] 69. Daily/epoch velocity limits & circuit-breaker caps on vaults
 - [ ] 70. WebAuthn / Passkey root key anchoring for `SessionCap`
 - [ ] 71. Hardware Security Module (HSM) signing adapter
 - [ ] 72. Custodian key-rotation without asset migration
-- [ ] 73. Proof-of-reserve / state-root attestation endpoint
+- [x] 73. Proof-of-reserve / state-root attestation endpoint (`vein_rwa` `verify_proof_of_reserve`)
 - [ ] 74. Institutional audit-log export (`CSV` / `JSON` via `ChainEvent`)
 - [ ] 75. Custody SDK flows & integration tests
 

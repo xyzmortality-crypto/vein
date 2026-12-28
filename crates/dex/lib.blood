@@ -1,0 +1,68 @@
+namespace vein_dex
+
+@derive(Copy, Eq)
+pub enum DexError {
+    ZeroInput,
+    InsufficientLiquidity,
+    SlippageExceeded,
+}
+
+/// High-throughput constant-product AMM pool designed to settle via Vein's
+/// commutative `HotDelta` lanes without exclusive account write locks.
+@derive(Copy, Eq)
+pub struct LiquidityPool {
+    pub pool_id: u64,
+    pub reserve_a: u64,
+    pub reserve_b: u64,
+    pub fee_bps: u64,
+    pub fees_collected_a: u64,
+}
+
+pub fn LiquidityPool.new(pool_id: u64, reserve_a: u64, reserve_b: u64, fee_bps: u64) -> LiquidityPool {
+    LiquidityPool {
+        pool_id,
+        reserve_a,
+        reserve_b,
+        fee_bps,
+        fees_collected_a: 0,
+    }
+}
+
+/// Execute an A -> B swap with fee deduction and strict slippage protection.
+pub fn LiquidityPool.swap_a_for_b(mut pool: LiquidityPool, amount_in: u64, min_out: u64) -> u64 fails { DexError } {
+    if amount_in == 0 {
+        fail DexError.ZeroInput
+    }
+    if pool.reserve_a == 0 || pool.reserve_b == 0 {
+        fail DexError.InsufficientLiquidity
+    }
+    let fee = (amount_in * pool.fee_bps) / 10_000
+    let net_in = amount_in - fee
+    let amount_out = (pool.reserve_b * net_in) / (pool.reserve_a + net_in)
+    if amount_out < min_out {
+        fail DexError.SlippageExceeded
+    }
+    if amount_out >= pool.reserve_b {
+        fail DexError.InsufficientLiquidity
+    }
+    pool.reserve_a += net_in
+    pool.reserve_b -= amount_out
+    pool.fees_collected_a += fee
+    amount_out
+}
+
+test "DEX swap enforces slippage protection and accrues LP fees" {
+    let pool = LiquidityPool.new(1, 100_000, 100_000, 30)
+    let out = pool.swap_a_for_b(10_000, 9_000)?
+    assert out >= 9_000
+    assert pool.fees_collected_a == 30
+
+    let slipped = try {
+        let _ = pool.swap_a_for_b(1_000, 5_000)?
+        false
+    } catch {
+        DexError.SlippageExceeded => true
+        _ => false
+    }
+    assert slipped
+}

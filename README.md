@@ -51,7 +51,12 @@ See [`sdk/`](sdk/README.md) for `VeinClient`, `genesisHash` provenance verificat
 | [`crates/exec`](crates/exec/) | `StateView` & `SigVerifier` effects, parallel lane scheduler, commutative deltas, state root |
 | [`crates/exosome`](crates/exosome/) | Optional post-quantum Exosome privacy commitments, nullifiers, and `receptor_tag`s |
 | [`crates/evm`](crates/evm/) | 20-byte `EvmAddr` mapping and replay-protected cross-chain bridge adapter |
-| [`crates/node`](crates/node/) | Validator node CLI (`--sim` / `--serve <id> <port>`) and integration tests |
+| [`crates/staking`](crates/staking/) | Stake-weighted validator pool, epoch rewards, and automated equivocation slashing |
+| [`crates/custody`](crates/custody/) | Institutional M-of-N `ThresholdVault` (timelocked) and bounded `SessionCap`s |
+| [`crates/rwa`](crates/rwa/) | Tokenized `YieldBond`s, `CompliancePolicy` KYC effect, and Proof-of-Reserve checks |
+| [`crates/dex`](crates/dex/) | Constant-product `LiquidityPool` AMM with slippage protection for `HotDelta` lanes |
+| [`crates/gov`](crates/gov/) | On-chain governance `Proposal`s with quorum, majority, and timelock enforcement |
+| [`crates/node`](crates/node/) | Validator node CLI (`--sim` / `--serve <id> <port>`), JSON-RPC, and faucet |
 | [`sdk`](sdk/) | TypeScript SDK (`VeinClient`, PQ session helpers, EVM bridge types) |
 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) | Reproducible CI build, `SHA256SUMS.txt`, and SLSA build provenance attestation |
 

@@ -1,0 +1,119 @@
+namespace vein_rwa
+
+@derive(Copy, Eq)
+pub enum RwaError {
+    NotAuthorized,
+    NotMatured,
+    UnderCollateralized,
+    ZeroPrincipal,
+}
+
+/// Swappable institutional compliance policy effect:
+/// Regulated RWA pools wire a KYC/allowlist layer; permissionless pools wire an open layer.
+pub service CompliancePolicy {
+    fn check_transfer(from: u64, to: u64, amount: u64) fails { RwaError }
+}
+
+/// Tokenized institutional fixed-income / T-bill instrument.
+@derive(Copy, Eq)
+pub struct YieldBond {
+    pub bond_id: u64,
+    pub owner: u64,
+    pub principal: u64,
+    pub apr_bps: u64,
+    pub maturity_round: u64,
+    pub accrued_yield: u64,
+    pub redeemed: bool,
+}
+
+pub fn YieldBond.issue(bond_id: u64, owner: u64, principal: u64, apr_bps: u64, maturity_round: u64) -> YieldBond fails { RwaError } {
+    if principal == 0 {
+        fail RwaError.ZeroPrincipal
+    }
+    YieldBond {
+        bond_id,
+        owner,
+        principal,
+        apr_bps,
+        maturity_round,
+        accrued_yield: 0,
+        redeemed: false,
+    }
+}
+
+pub fn YieldBond.accrue_epochs(mut bond: YieldBond, epochs: u64) {
+    // Simple deterministic basis-point accrual: (principal * apr_bps * epochs) / (10_000 * 365)
+    let delta = (bond.principal * bond.apr_bps * epochs) / 3_650_000
+    bond.accrued_yield += delta
+}
+
+pub fn YieldBond.transfer(mut bond: YieldBond, to: u64) needs { CompliancePolicy } fails { RwaError } {
+    CompliancePolicy.check_transfer(bond.owner, to, bond.principal)?
+    bond.owner = to
+}
+
+pub fn YieldBond.redeem(mut bond: YieldBond, current_round: u64) -> u64 fails { RwaError } {
+    if current_round < bond.maturity_round {
+        fail RwaError.NotMatured
+    }
+    bond.redeemed = true
+    bond.principal + bond.accrued_yield
+}
+
+/// Verify institutional Proof-of-Reserve backing (>= 100% / 10,000 bps).
+pub fn verify_proof_of_reserve(total_liabilities: u64, attested_reserves: u64) -> u64 fails { RwaError } {
+    if total_liabilities == 0 {
+        return 10_000
+    }
+    let ratio_bps = (attested_reserves * 10_000) / total_liabilities
+    if ratio_bps < 10_000 {
+        fail RwaError.UnderCollateralized
+    }
+    ratio_bps
+}
+
+priv layer InstitutionalKycPolicy: CompliancePolicy {
+    fn check_transfer(from: u64, to: u64, _amount: u64) fails { RwaError } {
+        // Allowlisted institutional participants 100..=199
+        if from < 100 || from > 199 || to < 100 || to > 199 {
+            fail RwaError.NotAuthorized
+        }
+    }
+}
+
+test "institutional RWA bond enforces compliance policy, accrual, maturity, and proof-of-reserve" {
+    let bond = YieldBond.issue(1, 101, 1_000_000, 500, 100)?
+    bond.accrue_epochs(365)
+    assert bond.accrued_yield == 50_000
+
+    provide { InstitutionalKycPolicy } {
+        // Non-KYC destination rejected
+        let blocked = try {
+            bond.transfer(999)?
+            false
+        } catch {
+            RwaError.NotAuthorized => true
+            _ => false
+        }
+        assert blocked
+
+        // KYC destination succeeds
+        bond.transfer(102)?
+        assert bond.owner == 102
+    }
+
+    // Early redemption rejected
+    let early = try {
+        let _ = bond.redeem(50)?
+        false
+    } catch {
+        RwaError.NotMatured => true
+        _ => false
+    }
+    assert early
+
+    // Mature redemption succeeds
+    let payout = bond.redeem(100)?
+    assert payout == 1_050_000
+    assert verify_proof_of_reserve(1_000_000, 1_050_000)? == 10_500
+}

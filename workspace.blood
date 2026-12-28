@@ -7,6 +7,9 @@ Workspace {
         "crates/evm",
         "crates/staking",
         "crates/custody",
+        "crates/rwa",
+        "crates/dex",
+        "crates/gov",
         "crates/node",
     ]
 }

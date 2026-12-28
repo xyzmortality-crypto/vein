@@ -1,0 +1,89 @@
+namespace vein_gov
+
+@derive(Copy, Eq)
+pub enum GovError {
+    DuplicateVote,
+    QuorumNotMet,
+    ProposalRejected,
+    TimelockActive,
+    AlreadyExecuted,
+}
+
+/// Timelocked on-chain governance proposal for protocol & parameter upgrades.
+pub struct Proposal {
+    pub id: u64,
+    pub quorum: u64,
+    pub yes_votes: u64,
+    pub no_votes: u64,
+    pub voters: Set<u64>,
+    pub eta_round: u64,
+    pub executed: bool,
+}
+
+pub fn Proposal.new(id: u64, quorum: u64, eta_round: u64) -> Proposal {
+    Proposal {
+        id,
+        quorum,
+        yes_votes: 0,
+        no_votes: 0,
+        voters: Set.new(),
+        eta_round,
+        executed: false,
+    }
+}
+
+pub fn Proposal.cast_vote(mut p: Proposal, voter: u64, weight: u64, support: bool) fails { GovError } {
+    if !p.voters.insert(voter) {
+        fail GovError.DuplicateVote
+    }
+    if support {
+        p.yes_votes += weight
+    } else {
+        p.no_votes += weight
+    }
+}
+
+pub fn Proposal.execute(mut p: Proposal, current_round: u64) fails { GovError } {
+    if p.executed {
+        fail GovError.AlreadyExecuted
+    }
+    if current_round < p.eta_round {
+        fail GovError.TimelockActive
+    }
+    if p.yes_votes + p.no_votes < p.quorum {
+        fail GovError.QuorumNotMet
+    }
+    if p.yes_votes <= p.no_votes {
+        fail GovError.ProposalRejected
+    }
+    p.executed = true
+}
+
+test "governance enforces unique voters, quorum, majority, and timelock" {
+    let p = Proposal.new(1, 1_000, 20)
+    p.cast_vote(1, 600, true)?
+    p.cast_vote(2, 500, true)?
+
+    // Duplicate vote rejected
+    let dup = try {
+        p.cast_vote(1, 100, true)?
+        false
+    } catch {
+        GovError.DuplicateVote => true
+        _ => false
+    }
+    assert dup
+
+    // Timelock active before round 20
+    let early = try {
+        p.execute(19)?
+        false
+    } catch {
+        GovError.TimelockActive => true
+        _ => false
+    }
+    assert early
+
+    p.execute(20)?
+    assert p.executed
+}
