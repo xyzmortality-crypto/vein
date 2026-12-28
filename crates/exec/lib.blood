@@ -7,6 +7,9 @@ pub enum ExecError {
     NegativeHotBalance,
     InvalidAuthProof,
     DuplicateBridgeNonce,
+    SelfTransfer,
+    ZeroAmount,
+    BalanceOverflow,
 }
 
 /// Swappable storage-read effect:
@@ -113,11 +116,20 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
         }
         match tx.op {
             .Transfer { from, to, amount } => {
+                if amount == 0 {
+                    fail ExecError.ZeroAmount
+                }
+                if from == to {
+                    fail ExecError.SelfTransfer
+                }
                 let from_bal = batch.writes.lookup(from) ?? StateView.get_balance(from)
                 if from_bal < amount {
                     fail ExecError.InsufficientBalance
                 }
                 let to_bal = batch.writes.lookup(to) ?? StateView.get_balance(to)
+                if to_bal > std.u64.MAX - amount {
+                    fail ExecError.BalanceOverflow
+                }
                 batch.writes.insert(from, from_bal - amount)
                 batch.writes.insert(to, to_bal + amount)
             }
@@ -138,17 +150,29 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 batch.new_commitments.push(new_commitment)
             }
             .EvmTransfer { from, to, amount } => {
+                if amount == 0 {
+                    fail ExecError.ZeroAmount
+                }
                 let from_id = from.to_vein_id()
                 let to_id = to.to_vein_id()
+                if from_id == to_id {
+                    fail ExecError.SelfTransfer
+                }
                 let from_bal = batch.writes.lookup(from_id) ?? StateView.get_balance(from_id)
                 if from_bal < amount {
                     fail ExecError.InsufficientBalance
                 }
                 let to_bal = batch.writes.lookup(to_id) ?? StateView.get_balance(to_id)
+                if to_bal > std.u64.MAX - amount {
+                    fail ExecError.BalanceOverflow
+                }
                 batch.writes.insert(from_id, from_bal - amount)
                 batch.writes.insert(to_id, to_bal + amount)
             }
             .EvmBridgeDeposit { source_chain_id, evm_sender: _, recipient, amount, bridge_nonce } => {
+                if amount == 0 {
+                    fail ExecError.ZeroAmount
+                }
                 let replay_key = vein_types.blake3_u64_pair(0x41u8, source_chain_id, bridge_nonce)
                 if StateView.has_nullifier(replay_key) {
                     fail ExecError.DuplicateBridgeNonce
@@ -160,6 +184,9 @@ pub fn execute_lane(lane: Lane) -> StateDeltaBatch needs { StateView, SigVerifie
                 }
                 batch.new_nullifiers.push(replay_key)
                 let prev = batch.writes.lookup(recipient) ?? StateView.get_balance(recipient)
+                if prev > std.u64.MAX - amount {
+                    fail ExecError.BalanceOverflow
+                }
                 batch.writes.insert(recipient, prev + amount)
             }
         }
@@ -334,6 +361,82 @@ test "duplicate exosome nullifier is rejected" {
             false
         } catch {
             ExecError.DuplicateNullifier => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "security: self-transfer inflation attack is rejected" {
+    let tx = vein_types.Tx {
+        id: 1,
+        footprint: vein_types.EffectFootprint { reads: [1], writes: [1], deltas: [] },
+        op: .Transfer { from: 1, to: 1, amount: 500 },
+        auth: .SystemGenesis,
+        is_exosome: false,
+    }
+    let lanes = partition_lanes([move tx])
+    provide { MockStateView, MockSigVerifier } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.SelfTransfer => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "security: bridge deposit replay attack is rejected" {
+    let sender = vein_types.EvmAddr { bytes: [1u8; 20] }
+    let txs: Vec<vein_types.Tx> = [
+        vein_types.Tx {
+            id: 1,
+            footprint: vein_types.EffectFootprint { reads: [], writes: [777], deltas: [] },
+            op: .EvmBridgeDeposit { source_chain_id: 1, evm_sender: sender, recipient: 777, amount: 100, bridge_nonce: 42 },
+            auth: .SystemGenesis,
+            is_exosome: false,
+        },
+        vein_types.Tx {
+            id: 2,
+            footprint: vein_types.EffectFootprint { reads: [], writes: [778], deltas: [] },
+            op: .EvmBridgeDeposit { source_chain_id: 1, evm_sender: sender, recipient: 778, amount: 100, bridge_nonce: 42 },
+            auth: .SystemGenesis,
+            is_exosome: false,
+        },
+    ]
+    let lanes = partition_lanes(txs)
+    assert lanes.len() == 1
+    provide { MockStateView, MockSigVerifier } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.DuplicateBridgeNonce => true
+            _ => false
+        }
+        assert rejected
+    }
+}
+
+test "security: balance overflow attack is rejected" {
+    let sender = vein_types.EvmAddr { bytes: [2u8; 20] }
+    // Account 1 has balance 1000 in MockStateView; depositing u64.MAX overflows.
+    let tx = vein_types.Tx {
+        id: 1,
+        footprint: vein_types.EffectFootprint { reads: [], writes: [1], deltas: [] },
+        op: .EvmBridgeDeposit { source_chain_id: 1, evm_sender: sender, recipient: 1, amount: std.u64.MAX, bridge_nonce: 1 },
+        auth: .SystemGenesis,
+        is_exosome: false,
+    }
+    let lanes = partition_lanes([move tx])
+    provide { MockStateView, MockSigVerifier } {
+        let rejected = try {
+            let _ = execute_lane(lanes[0])?
+            false
+        } catch {
+            ExecError.BalanceOverflow => true
             _ => false
         }
         assert rejected

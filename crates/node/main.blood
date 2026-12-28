@@ -156,6 +156,18 @@ priv fn status_json(validator_id: u64, r: SimReport) -> str {
     "{\"chain_id\":${r.chain_id},\"validator_id\":$validator_id,\"genesis_hash\":\"${r.genesis_hash}\",\"state_root\":\"${r.state_root}\",\"committed_round\":${r.committed_round},\"committed_txs\":${r.committed_txs},\"lanes\":${r.lane_count},\"executed_txs\":${r.executed_txs},\"hot_999\":${r.hot_balance},\"evm_bridged_777\":${r.evm_bridged_balance},\"exosomes\":${r.exosome_commitments}}"
 }
 
+priv fn http_response_for(req_text: str, ok_body: str) -> str {
+    if !req_text.starts_with("GET ") {
+        let body = "{\"error\":\"method_not_allowed\"}"
+        return "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    }
+    if req_text.starts_with("GET /status ") || req_text.starts_with("GET /health ") || req_text.starts_with("GET /provenance ") {
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${ok_body.len()}\r\nConnection: close\r\n\r\n$ok_body"
+    }
+    let body = "{\"error\":\"not_found\"}"
+    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
 priv fn serve_http(validator_id: u64, port: u16, r: SimReport) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
     let listener: std.os.Fd = std.sys.Net.listen(
         std.sys.SocketAddr.unspecified(port),
@@ -166,13 +178,14 @@ priv fn serve_http(validator_id: u64, port: u16, r: SimReport) needs { std.sys.S
     std.sys.Stdio.write_out("vein-node validator=$validator_id listening=0.0.0.0:$port genesis=${r.genesis_hash} state_root=${r.state_root}\n")?
 
     let body = status_json(validator_id, r)
-    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
-    let resp_bytes = std.bytes.of_str(resp)
 
     loop (_i: u64 = 0) {
         let client: std.os.Fd = std.sys.Net.accept(listener)?
-        let rx = std.bytes.Bytes.with_capacity(1024)
+        let rx = std.bytes.Bytes.with_capacity(4096)
         let _ = std.sys.Net.recv(client, mut rx) ?? 0
+        let req_text = rx.to_str() ?? ""
+        let resp = http_response_for(req_text, body)
+        let resp_bytes = std.bytes.of_str(resp)
         let _ = std.sys.Net.send(client, resp_bytes.view_of()) ?? ()
         std.sys.Net.close_quiet(move client)
         continue(0)
@@ -205,4 +218,13 @@ test "end-to-end 4-validator DAG + parallel lanes + PQ auth + exosomes + EVM bri
     assert r1.genesis_hash == r2.genesis_hash
     assert r1.state_root == r2.state_root
     assert r1.state_root.len() == 64
+}
+
+test "security: HTTP endpoint rejects non-GET methods and unknown paths" {
+    let r_ok = http_response_for("GET /status HTTP/1.1\r\n", "{}")
+    assert r_ok.starts_with("HTTP/1.1 200 OK")
+    let r_405 = http_response_for("POST /status HTTP/1.1\r\n", "{}")
+    assert r_405.starts_with("HTTP/1.1 405 Method Not Allowed")
+    let r_404 = http_response_for("GET /admin HTTP/1.1\r\n", "{}")
+    assert r_404.starts_with("HTTP/1.1 404 Not Found")
 }

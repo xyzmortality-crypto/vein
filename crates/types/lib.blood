@@ -1,5 +1,11 @@
 namespace vein_types
 
+@derive(Copy, Eq)
+pub enum AssetError {
+    DenomMismatch,
+    AmountOverflow,
+}
+
 /// Linear digital asset: cannot be duplicated or silently dropped.
 /// Must be explicitly consumed via `merge_assets`, `split_asset`, `burn_asset`, or `into_parts`.
 pub linear struct Asset {
@@ -11,9 +17,15 @@ pub fn mint_asset(denom_id: u64, amount: u64) -> Asset {
     Asset { denom_id, amount }
 }
 
-pub fn merge_assets(move a: Asset, move b: Asset) -> Asset {
+pub fn merge_assets(move a: Asset, move b: Asset) -> Asset fails { AssetError } {
     let Asset { denom_id: d1, amount: a1 } = move a
-    let Asset { denom_id: _, amount: a2 } = move b
+    let Asset { denom_id: d2, amount: a2 } = move b
+    if d1 != d2 {
+        fail AssetError.DenomMismatch
+    }
+    if a1 > std.u64.MAX - a2 {
+        fail AssetError.AmountOverflow
+    }
     Asset { denom_id: d1, amount: a1 + a2 }
 }
 
@@ -175,8 +187,36 @@ pub fn Hash32.to_hex(h: Hash32) -> str {
 test "linear asset mint, split, merge, and burn" {
     let a = mint_asset(1, 500)
     let (left, right) = split_asset(move a, 200)
-    let merged = merge_assets(move left, move right)
+    let merged = merge_assets(move left, move right)?
     assert burn_asset(move merged) == 500
+}
+
+test "security: cross-denom asset merge is rejected" {
+    let a = mint_asset(1, 100)
+    let b = mint_asset(2, 100)
+    let rejected = try {
+        let m = merge_assets(move a, move b)?
+        let _ = burn_asset(move m)
+        false
+    } catch {
+        AssetError.DenomMismatch => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "security: asset merge overflow is rejected" {
+    let a = mint_asset(1, std.u64.MAX)
+    let b = mint_asset(1, 1)
+    let rejected = try {
+        let m = merge_assets(move a, move b)?
+        let _ = burn_asset(move m)
+        false
+    } catch {
+        AssetError.AmountOverflow => true
+        _ => false
+    }
+    assert rejected
 }
 
 test "blake3 domain-separated digest is deterministic" {

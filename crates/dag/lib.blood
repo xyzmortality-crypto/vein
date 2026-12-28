@@ -5,7 +5,12 @@ pub enum DagError {
     InvalidAuthor,
     InsufficientParents,
     Equivocation,
+    InvalidDigest,
+    UnknownParent,
+    VertexLimitExceeded,
 }
+
+priv const MAX_TXS_PER_VERTEX: u64 = 10_000
 
 @derive(Copy, Eq, Hash)
 pub struct VertexRef {
@@ -71,10 +76,17 @@ priv fn has_vertex(dag: DagState, round: u64, author: u64) -> Option<vein_types.
 }
 
 /// Insert a vertex into the uncertified DAG after checking author bounds,
-/// equivocation, and 2f+1 parent quorum for round > 0.
+/// digest integrity, DoS limits, equivocation, and 2f+1 verified parent quorum for round > 0.
 pub fn DagState.insert_vertex(mut dag: DagState, move v: DagVertex) fails { DagError } {
     if v.author >= dag.validator_count {
         fail DagError.InvalidAuthor
+    }
+    if v.txs.len() > MAX_TXS_PER_VERTEX || v.parents.len() > dag.validator_count * 2 {
+        fail DagError.VertexLimitExceeded
+    }
+    let expected_digest = compute_vertex_digest(v.round, v.author, v.txs.len(), v.parents.len())
+    if v.digest != expected_digest {
+        fail DagError.InvalidDigest
     }
     if has_vertex(dag, v.round, v.author) is .Some(existing) {
         if existing == v.digest {
@@ -86,6 +98,13 @@ pub fn DagState.insert_vertex(mut dag: DagState, move v: DagVertex) fails { DagE
         let distinct_authors = Set.new<u64>()
         for p in v.parents {
             if p.round == v.round - 1 && p.author < dag.validator_count {
+                let parent_ok = match has_vertex(dag, p.round, p.author) {
+                    .Some(known_digest) => known_digest == p.digest
+                    .None => false
+                }
+                if !parent_ok {
+                    fail DagError.UnknownParent
+                }
                 let _ = distinct_authors.insert(p.author)
             }
         }
@@ -267,4 +286,57 @@ test "property: two honest nodes commit identical tx order regardless of arrival
     for i in 0..out_a.len() {
         assert out_a[i].id == out_b[i].id
     }
+}
+
+test "security: tampered vertex digest is rejected" {
+    let dag = DagState.new(4)
+    let v = DagVertex {
+        round: 0,
+        author: 0,
+        parents: [],
+        txs: [],
+        digest: vein_types.blake3_u64_pair(0xffu8, 123, 456),
+    }
+    let rejected = try {
+        dag.insert_vertex(move v)?
+        false
+    } catch {
+        DagError.InvalidDigest => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "security: ghost parent digest is rejected" {
+    let dag = DagState.new(4)
+    dag.insert_vertex(make_vertex(0, 0, [], []))?
+    let fake_parents: Vec<VertexRef> = [
+        VertexRef { round: 0, author: 0, digest: vein_types.blake3_u64_pair(0xffu8, 9, 9) },
+        VertexRef { round: 0, author: 1, digest: vein_types.blake3_u64_pair(0xffu8, 8, 8) },
+        VertexRef { round: 0, author: 2, digest: vein_types.blake3_u64_pair(0xffu8, 7, 7) },
+    ]
+    let rejected = try {
+        dag.insert_vertex(make_vertex(1, 0, fake_parents, []))?
+        false
+    } catch {
+        DagError.UnknownParent => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "security: duplicate-author parent inflation is rejected" {
+    let dag = DagState.new(4)
+    let v0 = make_vertex(0, 0, [], [])
+    let r0 = VertexRef { round: 0, author: 0, digest: v0.digest }
+    dag.insert_vertex(move v0)?
+    let inflated_parents: Vec<VertexRef> = [r0, r0, r0]
+    let rejected = try {
+        dag.insert_vertex(make_vertex(1, 0, inflated_parents, []))?
+        false
+    } catch {
+        DagError.InsufficientParents => true
+        _ => false
+    }
+    assert rejected
 }
